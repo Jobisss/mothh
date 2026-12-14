@@ -45,6 +45,18 @@ pub fn connect(ui: &AppWindow, modules: &Modules) -> Tray {
     }
 }
 
+/// Mostra a janela (escondida na bandeja ou minimizada), na frente das
+/// outras: quem abriu o mothh de novo (`single.rs`) quer ver ele.
+pub fn show(ui: &AppWindow) {
+    #[cfg(windows)]
+    bring_back(ui);
+    #[cfg(not(windows))]
+    {
+        let _ = ui.show();
+        ui.window().set_minimized(false);
+    }
+}
+
 /// Mostra a janela de novo, na frente das outras.
 #[cfg(windows)]
 fn bring_back(ui: &AppWindow) {

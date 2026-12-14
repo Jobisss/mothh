@@ -29,7 +29,7 @@ mod identity;
 mod vault;
 
 pub use group::{Group, Invitation, PendingCommit, Received};
-pub use identity::Identity;
+pub use identity::{Identity, write_durably};
 pub use vault::{FileVault, MemoryVault, SystemVault, Vault};
 
 /// O que pode dar errado. As mensagens são para o log; a tela mostra algo

@@ -1830,6 +1830,9 @@ fn apply(
                 state.e2ee = match E2ee::open(saved.profile(), user_id, device) {
                     Ok(e2ee) => Some(e2ee),
                     Err(err) => {
+                        crate::diag::report(format!(
+                            "erro na troca de chaves, abrir as chaves deste aparelho: {err}"
+                        ));
                         set_status(ui, format!("não deu para abrir as chaves: {err}"));
                         None
                     }

@@ -24,7 +24,7 @@ pub(crate) const CIPHERSUITE: Ciphersuite =
 
 /// Quantas épocas passadas cada aparelho guarda para decifrar mensagens que
 /// chegaram atrasadas (enviadas pouco antes de alguém entrar ou sair).
-const MAX_PAST_EPOCHS: usize = 16;
+const MAX_PAST_EPOCHS: usize = 64;
 
 /// Quantas mensagens de uma mesma pessoa podem chegar fora de ordem, e o
 /// maior salto para a frente: o histórico às vezes chega depois da última
@@ -216,13 +216,7 @@ impl Identity {
         };
         let plain = storage_to_bytes(self.provider.storage());
         let bytes = encrypt(&state.key, &plain, self.provider.rand())?;
-        // Escreve ao lado e renomeia: ou o arquivo novo inteiro, ou o velho.
-        let temp = state.path.with_extension("tmp");
-        if let Some(dir) = state.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(&temp, &state.path)?;
+        write_durably(&state.path, &bytes)?;
         Ok(())
     }
 
@@ -329,6 +323,25 @@ impl Identity {
     pub(crate) fn signer(&self) -> &SignatureKeyPair {
         &self.signer
     }
+}
+
+/// Grava `bytes` em `path` sem deixar um arquivo pela metade: escreve ao
+/// lado, manda o sistema pôr no disco (`sync_all`) e só então renomeia.
+/// Sem o `sync_all`, desligar o PC logo depois de salvar podia deixar, no
+/// Windows, o arquivo novo com o tamanho certo mas cheio de zeros: o estado
+/// dos grupos não abria mais e o aparelho ficava sem ler nada.
+pub fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = path.with_extension("tmp");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, path)
 }
 
 /// O armazenamento do OpenMLS é um mapa de bytes para bytes. No arquivo

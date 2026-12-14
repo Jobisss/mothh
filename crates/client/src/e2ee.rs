@@ -107,6 +107,48 @@ const WELCOME_RETRIES: u8 = 3;
 /// Depois de quanto tempo sem resposta pede os commits de novo.
 const REFETCH: Duration = Duration::from_secs(10);
 
+/// Abre as chaves do aparelho: do cofre do sistema ou, sem cofre, do
+/// arquivo `cofre.json`.
+fn open_identity(
+    profile: &str,
+    user_id: &str,
+    state_file: &std::path::Path,
+    local_name: &str,
+    file_vault: &std::path::Path,
+) -> Result<Identity, crypto::Error> {
+    // O cofre do sistema às vezes usa um runtime próprio por baixo: abre
+    // fora do Tokio, numa thread comum.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // Quem já caiu no arquivo uma vez continua nele, senão a
+                // chave do estado salvo não bate mais.
+                if !file_vault.exists() {
+                    match Identity::open_with_local(
+                        &SystemVault::new(profile),
+                        user_id,
+                        state_file,
+                        local_name,
+                    ) {
+                        Ok(me) => return Ok(me),
+                        Err(crypto::Error::Vault(err)) => {
+                            eprintln!(
+                                "cofre do sistema indisponível ({err}); \
+                                 as chaves ficam em {}",
+                                file_vault.display()
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                let vault: &dyn Vault = &FileVault::new(file_vault);
+                Identity::open_with_local(vault, user_id, state_file, local_name)
+            })
+            .join()
+            .unwrap_or_else(|_| Err(crypto::Error::Vault("o cofre travou".into())))
+    })
+}
+
 impl E2ee {
     /// Abre as chaves de `user` neste perfil. A chave de assinatura fica no
     /// cofre do sistema; sem cofre (um Linux sem Secret Service), num arquivo
@@ -129,41 +171,54 @@ impl E2ee {
         let local_name = user.0.to_string();
         let file_vault = profile_file(profile, "cofre.json").ok_or("sem pasta de configuração")?;
 
-        // O cofre do sistema às vezes usa um runtime próprio por baixo: abre
-        // fora do Tokio, numa thread comum.
-        let profile = profile.to_string();
-        let me = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    // Quem já caiu no arquivo uma vez continua nele, senão a
-                    // chave do estado salvo não bate mais.
-                    if !file_vault.exists() {
-                        match Identity::open_with_local(
-                            &SystemVault::new(&profile),
-                            &user_id,
-                            &state_file,
-                            &local_name,
-                        ) {
-                            Ok(me) => return Ok(me),
-                            Err(crypto::Error::Vault(err)) => {
-                                eprintln!(
-                                    "cofre do sistema indisponível ({err}); \
-                                     as chaves ficam em {}",
-                                    file_vault.display()
-                                );
-                            }
-                            Err(err) => return Err(err),
-                        }
+        let open = || open_identity(profile, &user_id, &state_file, &local_name, &file_vault);
+        let me = match open() {
+            Ok(me) => me,
+            // O arquivo de estado não abre (estragado, ou a chave do cofre
+            // mudou). Antes o app desistia: ficava sem chaves para sempre,
+            // toda mensagem aparecia como "[cifrada]" e a chamada não
+            // entrava, sem nada no log. Agora tenta a cópia do último início
+            // que abriu e, se nem ela abrir, começa do zero: o servidor ainda
+            // conta este aparelho nos grupos, o app vê que não tem o grupo e
+            // pede para entrar de novo (`RejoinGroup`).
+            Err(crypto::Error::Corrupted) => {
+                let broken = state_file.with_extension("mls.quebrado");
+                let backup = state_file.with_extension("mls.bak");
+                crate::diag::report(format!(
+                    "troca de chaves: o estado salvo deste aparelho não abre; \
+                     guardado em {} e tentando a cópia de segurança",
+                    broken.display()
+                ));
+                let _ = std::fs::rename(&state_file, &broken);
+                let restored = backup.exists() && std::fs::copy(&backup, &state_file).is_ok();
+                match restored.then(open) {
+                    Some(Ok(me)) => {
+                        crate::diag::report(
+                            "troca de chaves: abriu pela cópia de segurança; \
+                             buscando os commits que faltam"
+                                .to_string(),
+                        );
+                        me
                     }
-                    let vault: &dyn Vault = &FileVault::new(&file_vault);
-                    Identity::open_with_local(vault, &user_id, &state_file, &local_name)
-                })
-                .join()
-                .unwrap_or_else(|_| Err(crypto::Error::Vault("o cofre travou".into())))
-        })
-        .map_err(|err| err.to_string())?;
+                    _ => {
+                        let _ = std::fs::remove_file(&state_file);
+                        crate::diag::report(
+                            "troca de chaves: começando do zero; este aparelho entra \
+                             de novo nos grupos (o que chegar daqui pra frente abre)"
+                                .to_string(),
+                        );
+                        open().map_err(|err| err.to_string())?
+                    }
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        // Cópia do estado que acabou de abrir, para o caso acima.
+        if state_file.exists() {
+            let _ = std::fs::copy(&state_file, state_file.with_extension("mls.bak"));
+        }
 
-        let texts_file = profile_file(&profile, &format!("{}.textos", user.0));
+        let texts_file = profile_file(profile, &format!("{}.textos", user.0));
         let texts = texts_file
             .as_ref()
             .and_then(|path| std::fs::read(path).ok())
@@ -692,7 +747,22 @@ impl E2ee {
         // qualquer pessoa. (Uma deste aparelho sem a cópia, de antes de
         // reinstalar, não abre e fica como ilegível.)
         if self.group(message.conversation_id).is_none() {
-            message.text = UNREADABLE.into();
+            // Este aparelho está entrando (de novo) no grupo: a mensagem pode
+            // ser da época em que ele vai entrar. Espera o welcome e tenta de
+            // novo; se for de antes dele, aí sim fica ilegível.
+            let conversation = message.conversation_id;
+            let joining = self.rejoining.contains(&conversation)
+                || self
+                    .server
+                    .get(&conversation)
+                    .is_some_and(|info| info.pending_add.contains(&self.device));
+            if joining {
+                self.waiting.insert(message.id, conversation);
+                message.text = DECRYPTING.into();
+            } else {
+                self.waiting.remove(&message.id);
+                message.text = UNREADABLE.into();
+            }
             return;
         }
         let group = self
@@ -862,20 +932,16 @@ impl E2ee {
         let saved = serde_json::to_vec(&self.texts)
             .ok()
             .and_then(|plain| self.me.seal_local(&plain).ok());
-        if let Some(bytes) = saved {
-            let temp = path.with_extension("tmp");
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::write(&temp, bytes).is_ok() {
-                let _ = std::fs::rename(&temp, path);
-            }
+        if let Some(bytes) = saved
+            && let Err(err) = crypto::write_durably(path, &bytes)
+        {
+            eprintln!("salvar os textos lidos: {err}");
         }
     }
 
     fn save(&self) {
         if let Err(err) = self.me.save() {
-            eprintln!("salvar as chaves: {err}");
+            crate::diag::report(format!("erro na troca de chaves, salvar as chaves: {err}"));
         }
     }
 }
@@ -1042,6 +1108,47 @@ mod tests {
             ana.send(conv, "a".repeat(MAX_MESSAGE_CHARS + 1), &mut out)
                 .is_err()
         );
+    }
+
+    /// O arquivo de estado zerado (o PC desligou bem na hora de salvar):
+    /// o app abre pela cópia de segurança e, sem ela, começa do zero, em vez
+    /// de ficar sem chaves para sempre.
+    #[test]
+    fn estado_zerado_abre_pela_copia_ou_do_zero() {
+        let profile = format!("teste-zerado-{}", Uuid::new_v4().simple());
+        let (u, d) = (user(5), DeviceId(Uuid::from_u128(5)));
+        let state = profile_file(&profile, &format!("{}.{}.mls", u.0, d.0)).unwrap();
+        let backup = state.with_extension("mls.bak");
+        let conv = ConversationId(Uuid::from_u128(90));
+        let mut out = Vec::new();
+
+        let mut e2ee = E2ee::open(&profile, u, d).unwrap();
+        e2ee.key_package_stock(0, &mut out);
+        e2ee.me.create_group(conv.0.as_bytes()).unwrap();
+        e2ee.save();
+        drop(e2ee);
+        // Abre de novo: o estado bom vira a cópia de segurança.
+        drop(E2ee::open(&profile, u, d).unwrap());
+        assert!(backup.exists());
+
+        let zeros = vec![0u8; std::fs::metadata(&state).unwrap().len() as usize];
+        std::fs::write(&state, &zeros).unwrap();
+        let mut e2ee = E2ee::open(&profile, u, d).expect("abre pela cópia");
+        assert!(e2ee.group(conv).is_some(), "o grupo veio da cópia");
+        drop(e2ee);
+
+        std::fs::write(&state, &zeros).unwrap();
+        std::fs::write(&backup, &zeros).unwrap();
+        let mut e2ee = E2ee::open(&profile, u, d).expect("começa do zero");
+        assert!(e2ee.group(conv).is_none());
+        drop(e2ee);
+
+        let dir = state.parent().unwrap();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&profile) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     #[test]

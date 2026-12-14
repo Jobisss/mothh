@@ -38,6 +38,7 @@ mod screen;
 mod session;
 mod sframe;
 mod share_audio;
+mod single;
 mod sound;
 mod system_audio;
 mod title_bar;
@@ -292,6 +293,12 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let profile = std::env::var("MOTHH_PERFIL").unwrap_or_else(|_| "padrao".into());
+    // Antes do log: um segundo mothh no mesmo perfil só chama o primeiro e
+    // sai, sem apagar o log dele.
+    let mut instance = match single::start(&profile) {
+        single::Start::First(instance) => instance,
+        single::Start::AlreadyRunning => return Ok(()),
+    };
     log_file::redirect(&profile);
     let url = std::env::var("MOTHH_SERVIDOR").unwrap_or_else(|_| {
         option_env!("MOTHH_DEFAULT_SERVIDOR")
@@ -317,6 +324,10 @@ fn main() -> Result<(), slint::PlatformError> {
     show_modules(&ui, &modules);
     system_audio::set_ducking(!modules.is_on(Module::KeepVolume));
     let _tray = tray::connect(&ui, &modules);
+    let shown = ui.as_weak();
+    instance.listen(move || {
+        let _ = shown.upgrade_in_event_loop(|ui| tray::show(&ui));
+    });
     let ui_handle = ui.as_weak();
     let registry = modules.clone();
     ui.on_toggle_module(move |id, on| {
