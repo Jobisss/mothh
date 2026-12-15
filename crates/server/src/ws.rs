@@ -32,9 +32,17 @@ enum Ended {
 
 pub async fn handle_socket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
+    // Qual instalação do app é esta (`Hello`). Vale a conexão inteira: depois
+    // de sair da conta e entrar de novo sem fechar o app, o `Hello` não vem
+    // outra vez. Antes isso fazia o login cair no aparelho "da conta" e, numa
+    // conta em que esse aparelho já era outra instalação, dar "Erro no
+    // servidor".
+    let mut hello = None;
 
     loop {
-        let Some(mut session) = authenticate(&mut sender, &mut receiver, &state).await else {
+        let Some(mut session) =
+            authenticate(&mut sender, &mut receiver, &state, &mut hello).await
+        else {
             return;
         };
         tracing::info!(username = %session.username, "entrou");
@@ -65,14 +73,13 @@ async fn authenticate(
     sender: &mut Sender,
     receiver: &mut Receiver,
     state: &AppState,
+    hello: &mut Option<(uuid::Uuid, String)>,
 ) -> Option<Session> {
-    // Qual instalação do app é esta (`Hello`, antes de entrar).
-    let mut hello = None;
     loop {
         let text = next_text(receiver).await?;
         let result = match serde_json::from_str::<ClientMessage>(&text) {
             Ok(ClientMessage::Hello { install, name }) => {
-                hello = Some((install, name));
+                *hello = Some((install, name));
                 continue;
             }
             Ok(ClientMessage::Resume { token }) => match state.resume(&token).await {

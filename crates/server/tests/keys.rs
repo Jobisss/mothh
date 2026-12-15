@@ -302,3 +302,51 @@ async fn chave_da_conversa_chega_a_todos_e_outro_lugar_le_com_a_senha(pool: PgPo
     .unwrap();
     assert_eq!(left, 0);
 }
+
+/// Sair e entrar de novo sem fechar o app (o app pede a senha assim na
+/// primeira vez com a chave da conta): o `Hello` do começo da conexão
+/// continua valendo, e o login cai no mesmo aparelho.
+#[sqlx::test]
+async fn sair_e_entrar_de_novo_na_mesma_conexao(pool: PgPool) {
+    let url = start_server(pool).await;
+    let (mut socket, _) = connect_async(&url).await.unwrap();
+    let install = uuid::Uuid::new_v4();
+    send(
+        &mut socket,
+        &ClientMessage::Hello {
+            install,
+            name: "pc".into(),
+        },
+    )
+    .await;
+    send(
+        &mut socket,
+        &ClientMessage::Register {
+            username: "jobiss".into(),
+            password: PASSWORD.into(),
+            email: Some("j@teste.com".into()),
+        },
+    )
+    .await;
+    let first = wait(&mut socket, |m| match m {
+        ServerMessage::Welcome { device_id, .. } => Some(device_id),
+        _ => None,
+    })
+    .await;
+    send(&mut socket, &ClientMessage::Logout).await;
+    send(
+        &mut socket,
+        &ClientMessage::Login {
+            username: "jobiss".into(),
+            password: PASSWORD.into(),
+        },
+    )
+    .await;
+    let again = wait(&mut socket, |m| match m {
+        ServerMessage::Welcome { device_id, .. } => Some(device_id),
+        ServerMessage::AuthError { reason } => panic!("{reason}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(first, again);
+}
