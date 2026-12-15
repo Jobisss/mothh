@@ -10,7 +10,7 @@ Se a release sair com outro número, é só trocar o título da seção.
 
 ## 0.6.14
 
-- Chamada que trava ("conexão ruim" e ninguém se ouvindo) agora sai e entra de novo sozinha, sem você precisar fazer isso.
+- Chamada que trava ("conexão ruim" e ninguém se ouvindo) se arruma sozinha: o mothh pede o áudio de quem sumiu de novo e, se o problema for a sua conexão, sai e entra na chamada por você.
 
 ## 0.6.13
 

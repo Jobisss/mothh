@@ -1062,6 +1062,12 @@ fn call_command(
                 state
                     .outgoing
                     .push(ClientMessage::JoinCall { conversation_id });
+            } else if reason.as_deref() == Some(call::REJOIN) {
+                set_status(
+                    ui,
+                    "a chamada travou várias vezes seguidas: confira a internet e entre de novo"
+                        .into(),
+                );
             } else if let Some(reason) = reason {
                 set_status(ui, reason);
             }

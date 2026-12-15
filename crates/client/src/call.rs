@@ -550,6 +550,8 @@ async fn run(
     let mut status = Status::default();
     let mut audio_stats = AudioStats::default();
     let mut lost_samples = 0u32;
+    let mut own_sent: Option<u64> = None;
+    let mut own_silent = 0u32;
     let mut stats_tick = interval(STATS);
     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut view = viewing().get();
@@ -753,28 +755,58 @@ async fn run(
             // no meio da chamada troca a saída e o microfone na hora.
             // Ping, perda e taxa do áudio de cada um (vão para o log).
             _ = stats_tick.tick() => {
+                let mut sent = None;
                 let route = match room.get_stats().await {
                     Ok(stats) => {
                         status.ping_ms = ping_ms(&stats);
+                        sent = own_audio_packets(&stats);
                         Some(route_summary(&stats))
                     }
                     Err(_) => None,
                 };
                 audio_stats.sample(&room, &names, status.ping_ms, route).await;
-                // "Conexão ruim" que não volta, ou alguém com o microfone
-                // ligado de quem não chega nada: antes a pessoa precisava
-                // sair e entrar de novo para se ouvirem. Agora o app faz isso.
+                // Nossa subida: o microfone ligado e nenhum pacote saindo.
+                if !muted && sent.is_some() && sent == own_sent {
+                    own_silent += 1;
+                } else {
+                    own_silent = 0;
+                }
+                own_sent = sent;
                 if matches!(me.connection_quality(), ConnectionQuality::Lost) {
                     lost_samples += 1;
                 } else {
                     lost_samples = 0;
                 }
-                let stalled = audio_stats.stalled(&names);
-                if lost_samples >= STALLED_SAMPLES || !stalled.is_empty() {
+                // Não chega nada de alguém com o microfone ligado: pede só a
+                // faixa dessa pessoa de novo, sem derrubar a chamada (o
+                // problema pode ser dela, e os outros continuam se ouvindo).
+                let mut gave_up = false;
+                for id in audio_stats.stalled() {
+                    let tries = audio_stats.retries.entry(id.clone()).or_default();
+                    if *tries >= RESUBSCRIBES {
+                        gave_up = true;
+                        continue;
+                    }
+                    *tries += 1;
                     crate::diag::report(format!(
-                        "chamada: travada (conexão {:?}, sem áudio de: {}); entrando de novo",
+                        "chamada: sem áudio de {}; pedindo a faixa de novo ({}ª vez)",
+                        names.get(&id).map_or(id.as_str(), String::as_str),
+                        tries
+                    ));
+                    audio_stats.forget(&id);
+                    resubscribe_mic(&room, &id);
+                    sync_subscriptions(&room, &view, ui);
+                }
+                // Entrar de novo só quando o problema é nosso: a conexão
+                // caiu, nosso áudio não sai, ou não chega de ninguém mesmo
+                // depois de pedir as faixas de novo.
+                let nobody = gave_up && audio_stats.hearing_nobody(&room);
+                if lost_samples >= STALLED_SAMPLES || own_silent >= STALLED_SAMPLES || nobody {
+                    crate::diag::report(format!(
+                        "chamada: travada (conexão {:?}, áudio saindo: {}, ouvindo alguém: {}); entrando de novo",
                         me.connection_quality(),
-                        stalled.join(", ")
+                        own_silent < STALLED_SAMPLES,
+                        !nobody,
                     ));
                     let _ = room.close().await;
                     return Err(REJOIN.into());
@@ -934,6 +966,9 @@ struct AudioStats {
     /// Por pessoa com o microfone ligado: quantas medidas seguidas sem
     /// chegar nenhum pacote de áudio dela.
     silent: HashMap<String, u32>,
+    /// Por pessoa: quantas vezes já pedimos a faixa dela de novo sem voltar
+    /// a chegar áudio.
+    retries: HashMap<String, u32>,
 }
 
 impl AudioStats {
@@ -949,15 +984,21 @@ impl AudioStats {
         let mut lines = Vec::new();
         for (identity, participant) in room.remote_participants() {
             let id = identity.to_string();
-            let Some(track) = participant
+            let mics: Vec<_> = participant
                 .track_publications()
                 .into_values()
                 .filter(|p| p.source() == TrackSource::Microphone)
-                .find_map(|p| match p.track() {
-                    Some(RemoteTrack::Audio(track)) => Some(track),
-                    _ => None,
-                })
-            else {
+                .collect();
+            let Some(track) = mics.iter().find_map(|p| match p.track() {
+                Some(RemoteTrack::Audio(track)) => Some(track),
+                _ => None,
+            }) else {
+                // Pedimos a faixa e ela nunca chegou: também é não ouvir.
+                if mics.iter().any(|p| p.is_desired() && !p.is_muted()) {
+                    *self.silent.entry(id).or_default() += 1;
+                } else {
+                    self.silent.remove(&id);
+                }
                 continue;
             };
             let Ok(stats) = track.get_stats().await else {
@@ -986,6 +1027,9 @@ impl AudioStats {
                 *self.silent.entry(id.clone()).or_default() += 1;
             } else {
                 self.silent.remove(&id);
+                if now.1 != got0 {
+                    self.retries.remove(&id);
+                }
             }
             if log_now {
                 let kbps =
@@ -1025,14 +1069,65 @@ impl AudioStats {
 impl AudioStats {
     /// De quem não chega áudio nenhum há [`STALLED_SAMPLES`] medidas, com o
     /// microfone ligado: a pessoa não está sendo ouvida.
-    fn stalled(&self, names: &HashMap<String, String>) -> Vec<String> {
+    fn stalled(&self) -> Vec<String> {
         self.silent
             .iter()
             .filter(|(_, n)| **n >= STALLED_SAMPLES)
-            .map(|(id, _)| names.get(id).cloned().unwrap_or_else(|| id.clone()))
+            .map(|(id, _)| id.clone())
             .collect()
     }
+
+    /// Recomeça a conta de alguém (a faixa foi pedida de novo).
+    fn forget(&mut self, id: &str) {
+        self.silent.remove(id);
+        self.last.remove(id);
+    }
+
+    /// Ninguém com o microfone ligado está chegando: o problema é nosso.
+    fn hearing_nobody(&self, room: &Room) -> bool {
+        let talking: Vec<String> = room
+            .remote_participants()
+            .into_iter()
+            .filter(|(_, p)| {
+                p.track_publications().values().any(|publication| {
+                    publication.source() == TrackSource::Microphone && !publication.is_muted()
+                })
+            })
+            .map(|(identity, _)| identity.to_string())
+            .collect();
+        !talking.is_empty()
+            && talking.iter().all(|id| {
+                self.silent.contains_key(id)
+                    || self.retries.get(id).is_some_and(|n| *n >= RESUBSCRIBES)
+            })
+    }
 }
+
+/// Cancela o pedido do microfone de alguém; `sync_subscriptions` pede de novo.
+fn resubscribe_mic(room: &Room, id: &str) {
+    for (identity, participant) in room.remote_participants() {
+        if identity.to_string() != id {
+            continue;
+        }
+        for publication in participant.track_publications().into_values() {
+            if publication.source() == TrackSource::Microphone {
+                publication.set_subscribed(false);
+            }
+        }
+    }
+}
+
+/// Quantos pacotes de áudio nosso já saíram (None sem microfone publicado).
+fn own_audio_packets(stats: &livekit::rtc_engine::SessionStats) -> Option<u64> {
+    use livekit::webrtc::stats::RtcStats;
+    stats.publisher_stats.iter().find_map(|s| match s {
+        RtcStats::OutboundRtp(o) if o.stream.kind == "audio" => Some(o.sent.packets_sent),
+        _ => None,
+    })
+}
+
+/// Quantas vezes pedir a faixa de alguém de novo antes de desistir dela.
+const RESUBSCRIBES: u32 = 2;
 
 /// Quantas medidas ([`STATS`]) seguidas sem áudio de alguém, ou com a nossa
 /// conexão caída, antes de entrar de novo na sala sozinho.
