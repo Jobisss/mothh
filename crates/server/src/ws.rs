@@ -40,8 +40,7 @@ pub async fn handle_socket(socket: WebSocket, state: AppState) {
     let mut hello = None;
 
     loop {
-        let Some(mut session) =
-            authenticate(&mut sender, &mut receiver, &state, &mut hello).await
+        let Some(mut session) = authenticate(&mut sender, &mut receiver, &state, &mut hello).await
         else {
             return;
         };
