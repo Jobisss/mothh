@@ -325,6 +325,17 @@ impl Identity {
     }
 }
 
+/// Abre o que [`Identity::seal_local`] cifrou, só com o cofre (sem o
+/// estado do MLS): o app novo ainda lê os textos guardados no modelo antigo.
+pub fn open_local_with(vault: &dyn Vault, name: &str, sealed: &[u8]) -> Result<Vec<u8>, Error> {
+    let key: [u8; FILE_KEY_LEN] = vault
+        .get(&format!("{name}/arquivo-chave"))?
+        .ok_or(Error::Corrupted)?
+        .try_into()
+        .map_err(|_| Error::Corrupted)?;
+    decrypt(&key, sealed)
+}
+
 /// Grava `bytes` em `path` sem deixar um arquivo pela metade: escreve ao
 /// lado, manda o sistema pôr no disco (`sync_all`) e só então renomeia.
 /// Sem o `sync_all`, desligar o PC logo depois de salvar podia deixar, no

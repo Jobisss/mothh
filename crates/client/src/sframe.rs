@@ -11,12 +11,11 @@
 //! Não é byte a byte o formato da RFC, mas cumpre o mesmo papel, e é o que
 //! o SDK em Rust oferece sem reescrever o transporte.
 //!
-//! A chave vem do grupo MLS da conversa (F2-08): o segredo exportado com o
-//! rótulo [`KEY_LABEL`] na época atual. Todos do grupo chegam ao mesmo
-//! segredo, então a chave é uma só para a sala ("shared key"). Quando o
-//! grupo muda (entra ou sai gente), a época sobe e vem uma chave nova pelo
-//! [`CallHandle::set_key`](crate::call::CallHandle::set_key): quem saiu do
-//! grupo não tem a chave nova e para de ouvir a chamada.
+//! A chave sai da chave da conversa (`crypto::account::media_key`, desde
+//! 15/12/2026): todos da conversa têm a mesma, então ela é uma só para a
+//! sala ("shared key") e a chamada entra assim que a chave da conversa
+//! chega. Ela fica na época 0; o anel abaixo continua para o caso de a
+//! chave mudar no meio da chamada ([`CallHandle::set_key`](crate::call::CallHandle::set_key)).
 //!
 //! As chaves ficam num anel de [`RING`] posições, uma por época
 //! (`época % RING`). Quem recebe ainda guarda as anteriores, então os
@@ -25,9 +24,6 @@
 use livekit::e2ee::key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
 use livekit::prelude::*;
-
-/// Rótulo do segredo exportado do grupo MLS para a mídia.
-pub const KEY_LABEL: &str = "mothh sframe";
 
 /// Tamanho do segredo exportado, em bytes.
 pub const KEY_LEN: usize = 32;

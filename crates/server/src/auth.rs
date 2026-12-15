@@ -394,6 +394,8 @@ impl AppState {
             .await
             .map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
+        // A chave da conta estava trancada pela senha antiga.
+        self.forget_account_keys(UserId(user_id)).await?;
         self.login_limiter.succeeded(&key);
         tracing::info!("senha recuperada por código");
         Ok(())

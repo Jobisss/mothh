@@ -346,6 +346,7 @@ async fn change_password_needs_the_current_one_and_drops_other_sessions(pool: Pg
         ClientMessage::ChangePassword {
             current: "senha-errada-1".into(),
             new: "outra-senha-456".into(),
+            keys: None,
         },
     )
     .await;
@@ -356,6 +357,7 @@ async fn change_password_needs_the_current_one_and_drops_other_sessions(pool: Pg
         ClientMessage::ChangePassword {
             current: PASSWORD.into(),
             new: "curta".into(),
+            keys: None,
         },
     )
     .await;
@@ -366,6 +368,7 @@ async fn change_password_needs_the_current_one_and_drops_other_sessions(pool: Pg
         ClientMessage::ChangePassword {
             current: PASSWORD.into(),
             new: "outra-senha-456".into(),
+            keys: None,
         },
     )
     .await;

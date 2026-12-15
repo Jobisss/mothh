@@ -24,12 +24,13 @@
 //! O que sai daqui são bytes opacos; a crate `protocol` decide como eles
 //! viajam. Ver `docs/seguranca.md`.
 
+pub mod account;
 mod group;
 mod identity;
 mod vault;
 
 pub use group::{Group, Invitation, PendingCommit, Received};
-pub use identity::{Identity, write_durably};
+pub use identity::{Identity, open_local_with, write_durably};
 pub use vault::{FileVault, MemoryVault, SystemVault, Vault};
 
 /// O que pode dar errado. As mensagens são para o log; a tela mostra algo

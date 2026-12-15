@@ -163,6 +163,11 @@ async fn chat(
             // Se nem a versão da foto saiu do banco, o resto também não sairia bem.
             let photo_version = state.photo_version(session.user_id).await.unwrap_or(0);
             let email = state.email_of(session.user_id).await.unwrap_or(None);
+            let account_keys = if session.approved {
+                state.account_keys(session.user_id).await.unwrap_or(None)
+            } else {
+                None
+            };
             let welcome = ServerMessage::Welcome {
                 user_id: session.user_id,
                 username: session.username.clone(),
@@ -175,6 +180,8 @@ async fn chat(
                 email,
                 device_id: Some(session.device),
                 approval_code,
+                account_keys_supported: true,
+                account_keys,
             };
             (welcome, calls)
         }
@@ -192,6 +199,13 @@ async fn chat(
     // convites para grupos MLS que chegaram com a pessoa fora, e o estado de
     // cada grupo (vai pelo canal de eventos, para todos os membros).
     let mut mls = Vec::new();
+    if session.approved {
+        match state.conversation_keys(session.user_id).await {
+            Ok(ServerMessage::ConversationKeys { keys }) if keys.is_empty() => {}
+            Ok(keys) => mls.push(keys),
+            Err(reason) => mls.push(ServerMessage::Error { reason }),
+        }
+    }
     match state.key_package_stock(session.device).await {
         Ok(stock) => mls.push(stock),
         Err(reason) => {
@@ -517,12 +531,37 @@ async fn handle_client_message(
             .await
             .err()
             .map(|reason| ServerMessage::Error { reason }),
-        ClientMessage::ChangePassword { current, new } => {
-            Some(match state.change_password(session, &current, &new).await {
+        ClientMessage::ChangePassword { current, new, keys } => {
+            let changed = state.change_password(session, &current, &new).await;
+            if changed.is_ok()
+                && let Some(keys) = keys
+                && let Err(reason) = state.rewrap_account_keys(session.user_id, &keys).await
+            {
+                return Some(ServerMessage::Error { reason });
+            }
+            Some(match changed {
                 Ok(()) => ServerMessage::PasswordChanged,
                 Err(reason) => ServerMessage::Error { reason },
             })
         }
+        ClientMessage::SetAccountKeys { keys, replace } => Some(
+            match state
+                .set_account_keys(session.user_id, &keys, replace)
+                .await
+            {
+                Ok(reply) => reply,
+                Err(reason) => ServerMessage::Error { reason },
+            },
+        ),
+        ClientMessage::ShareConversationKey {
+            conversation_id,
+            user_id,
+            sealed,
+        } => state
+            .share_conversation_key(session.user_id, conversation_id, user_id, &sealed)
+            .await
+            .err()
+            .map(|reason| ServerMessage::Error { reason }),
         // O aviso (`UserRenamed`) volta pelo canal de eventos, para todos.
         ClientMessage::Rename { username } => {
             match state.rename(session.user_id, &username).await {

@@ -103,7 +103,7 @@ impl AppState {
                         .fetch_one(&self.db)
                         .await
                         .map_err(db_error)?;
-                let approved = others == 0;
+                let approved = others == 0 || !self.device_approval;
                 let code = (!approved).then(new_code);
                 let inserted: Option<(Uuid, bool)> = sqlx::query_as(
                     "INSERT INTO devices (id, user_id, install, name, approved, code)
@@ -136,6 +136,17 @@ impl AppState {
                     .map_err(db_error)?,
                 }
             }
+        };
+        // Sem aprovação de aparelhos: um que ficou esperando de antes entra.
+        let approved = if !approved && !self.device_approval {
+            sqlx::query("UPDATE devices SET approved = true, code = NULL WHERE id = $1")
+                .bind(device)
+                .execute(&self.db)
+                .await
+                .map_err(db_error)?;
+            true
+        } else {
+            approved
         };
         // Uma sessão é de um aparelho só: o token copiado para outra
         // instalação não serve lá.

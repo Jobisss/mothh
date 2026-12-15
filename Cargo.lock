@@ -1629,7 +1629,9 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 name = "crypto"
 version = "0.2.0"
 dependencies = [
+ "argon2",
  "chacha20poly1305",
+ "hkdf 0.12.4",
  "keyring",
  "openmls",
  "openmls_basic_credential",
@@ -1637,9 +1639,11 @@ dependencies = [
  "openmls_rust_crypto",
  "openmls_traits",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tls_codec",
  "tokio",
+ "x25519-dalek 2.0.1",
 ]
 
 [[package]]

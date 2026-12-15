@@ -1,272 +1,155 @@
-//! Criptografia ponta a ponta das conversas (F2-08), do lado do app.
+//! Criptografia ponta a ponta das conversas, do lado do app.
 //!
-//! Cada conversa é um grupo MLS (crate `crypto`) com o id da conversa. O
-//! servidor só ordena e repassa: diz em que época cada grupo está, quem
-//! falta pôr ou tirar e quem deve fazer isso (`GroupState`). Este módulo
-//! reage a essas mensagens e devolve o que mandar de volta.
+//! Desde 15/12/2026 pela chave da conta (`crypto::account`): cada conversa
+//! tem uma chave, entregue a cada membro trancada para a conta dele; a chave
+//! da conta fica no servidor trancada pela senha. Qualquer aparelho que
+//! entra com a senha abre todas as conversas e todo o histórico, e a chamada
+//! tira a chave da mídia da mesma chave, sem esperar troca de chaves.
 //!
-//! O MLS não decifra a mesma mensagem duas vezes (as chaves de cada mensagem
-//! são apagadas depois de usadas) nem a própria mensagem. Por isso o texto de
-//! cada mensagem já lida fica guardado aqui, cifrado com a chave do aparelho,
-//! e o histórico que vem do servidor é preenchido a partir dessa cópia.
+//! O modelo anterior (MLS, um membro por aparelho) deixou mensagens que este
+//! modelo não abre. As que este aparelho já tinha lido continuam aparecendo,
+//! pela cópia guardada em `<perfil>.<conta>.textos`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
-use crypto::{FileVault, Group, Identity, Received, SystemVault, Vault};
+use crypto::account::{self, Account, AccountBundle, Key};
+use crypto::{FileVault, SystemVault, Vault};
 use protocol::{
-    ChatMessage, ClientMessage, ConversationId, DeviceId, EpochCommit, KeyPackageOf,
+    AccountKeys, ChatMessage, ClientMessage, ConversationId, ConversationKey, DeviceId,
     MAX_MESSAGE_CHARS, MessageId, Sealed, UserId,
 };
 
 use crate::session::profile_file;
 
-/// Abaixo disso o app publica mais pacotes de chaves, até `KEY_PACKAGES`.
-const KEY_PACKAGES_LOW: u32 = 10;
-const KEY_PACKAGES: u32 = 20;
-
-/// O que aparece no lugar de uma mensagem que este aparelho não lê: de antes
-/// de ele entrar na conversa, ou de uma instalação anterior do app.
+/// Uma mensagem que este aparelho não abre.
 pub const UNREADABLE: &str = "[cifrada: este aparelho não tem a chave desta mensagem]";
-/// Mensagem de uma época que ainda não chegou; some quando o commit chegar.
+/// Mensagem do modelo antigo de criptografia que este aparelho não tinha lido.
+pub const OLD: &str = "[mensagem antiga: de antes da criptografia nova, não abre mais]";
+/// Esperando a chave da conversa chegar; some quando ela chegar.
 pub const DECRYPTING: &str = "[decifrando...]";
-/// O MLS diz que outra pessoa escreveu: o servidor mentiu sobre o autor.
-pub const FORGED: &str = "[mensagem com autor trocado: ignorada]";
 
-/// O que o servidor disse, no último `GroupState`, sobre o grupo de uma
-/// conversa. Os membros são aparelhos: cada aparelho de cada pessoa.
-#[derive(Debug, Clone, Default)]
-pub struct ServerGroup {
-    pub epoch: u64,
-    pub members: Vec<DeviceId>,
-    pub pending_add: Vec<DeviceId>,
-    pub pending_remove: Vec<DeviceId>,
-    pub committer: Option<DeviceId>,
-}
+/// A conta neste aparelho ainda não está aberta e precisa da senha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeedPassword;
 
-/// A credencial MLS de um aparelho: `conta:aparelho`. O app antigo (e o
-/// servidor antigo) tinha só a conta, e aí o aparelho tem o mesmo id dela.
-fn credential(user: UserId, device: DeviceId) -> String {
-    if user.0 == device.0 {
-        user.0.to_string()
-    } else {
-        format!("{}:{}", user.0, device.0)
+fn bundle_of(keys: &AccountKeys) -> AccountBundle {
+    AccountBundle {
+        salt: keys.salt.0.clone(),
+        wrapped: keys.wrapped.0.clone(),
+        public: keys.public.0.clone(),
+        secret: keys.secret.0.clone(),
     }
 }
 
-/// A conta de quem assinou, pela credencial.
-fn user_of(credential: &str) -> &str {
-    credential.split(':').next().unwrap_or_default()
+fn keys_of(bundle: AccountBundle) -> AccountKeys {
+    AccountKeys {
+        salt: Sealed(bundle.salt),
+        wrapped: Sealed(bundle.wrapped),
+        public: Sealed(bundle.public),
+        secret: Sealed(bundle.secret),
+    }
 }
 
-/// O aparelho de quem assinou, pela credencial.
-fn device_of(credential: &str) -> &str {
-    credential.rsplit(':').next().unwrap_or_default()
-}
-
-pub struct E2ee {
-    me: Identity,
-    user: UserId,
-    /// Este aparelho, o membro dos grupos MLS.
-    device: DeviceId,
-    groups: HashMap<ConversationId, Group>,
-    server: HashMap<ConversationId, ServerGroup>,
-    /// Texto das mensagens já lidas, e onde ele fica salvo.
-    texts: HashMap<MessageId, String>,
-    texts_file: Option<PathBuf>,
-    /// Prévia de link que veio cifrada junto do texto (`links.rs`).
-    previews: HashMap<MessageId, crate::links::Preview>,
-    /// Mensagens que mandamos e ainda não voltaram do servidor com id.
-    sent: HashMap<Vec<u8>, String>,
-    /// Textos esperando o grupo ficar pronto para sair.
-    outbox: HashMap<ConversationId, Vec<String>>,
-    /// Mensagens de época futura, para tentar de novo depois de um commit.
-    waiting: HashMap<MessageId, ConversationId>,
-    /// Já pedimos algo e esperamos a resposta: não pede de novo.
-    creating: HashSet<ConversationId>,
-    claiming: HashSet<ConversationId>,
-    /// Quando pedimos os commits que faltam. Se a resposta se perde (a
-    /// conexão caiu no meio), pede de novo depois de [`REFETCH`]: antes, o
-    /// pedido ficava marcado para sempre e o aparelho parava numa época
-    /// velha, com a chave velha da chamada (uma pessoa deixava de ouvir a
-    /// outra até fechar o app).
-    fetching: HashMap<ConversationId, Instant>,
-    /// Pedimos para sair e entrar de novo e esperamos o welcome.
-    rejoining: HashSet<ConversationId>,
-    /// Welcomes que não abriram, por conversa: tenta de novo até
-    /// [`WELCOME_RETRIES`] vezes.
-    failed_welcomes: HashMap<ConversationId, u8>,
-    /// Já trocamos os pacotes do servidor pelos deste aparelho nesta sessão.
-    packages_replaced: bool,
-}
-
-/// Quantas vezes pede para entrar de novo quando um welcome não abre.
-const WELCOME_RETRIES: u8 = 3;
-
-/// Depois de quanto tempo sem resposta pede os commits de novo.
-const REFETCH: Duration = Duration::from_secs(10);
-
-/// Abre as chaves do aparelho: do cofre do sistema ou, sem cofre, do
-/// arquivo `cofre.json`.
-fn open_identity(
-    profile: &str,
-    user_id: &str,
-    state_file: &std::path::Path,
-    local_name: &str,
-    file_vault: &std::path::Path,
-) -> Result<Identity, crypto::Error> {
-    // O cofre do sistema às vezes usa um runtime próprio por baixo: abre
-    // fora do Tokio, numa thread comum.
+/// Onde as chaves deste aparelho ficam: o cofre do sistema, ou o arquivo
+/// `cofre.json` quando não há cofre. Roda numa thread comum: o cofre do
+/// sistema às vezes usa um runtime próprio por baixo.
+fn with_vault<T: Send>(profile: &str, f: impl Fn(&dyn Vault) -> T + Sync) -> Option<T> {
+    let file_vault = profile_file(profile, "cofre.json")?;
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                // Quem já caiu no arquivo uma vez continua nele, senão a
-                // chave do estado salvo não bate mais.
                 if !file_vault.exists() {
-                    match Identity::open_with_local(
-                        &SystemVault::new(profile),
-                        user_id,
-                        state_file,
-                        local_name,
-                    ) {
-                        Ok(me) => return Ok(me),
-                        Err(crypto::Error::Vault(err)) => {
-                            eprintln!(
-                                "cofre do sistema indisponível ({err}); \
-                                 as chaves ficam em {}",
-                                file_vault.display()
-                            );
-                        }
-                        Err(err) => return Err(err),
+                    let system = SystemVault::new(profile);
+                    // Confere se o cofre responde antes de confiar nele.
+                    if system.get("teste").is_ok() {
+                        return f(&system);
                     }
+                    eprintln!(
+                        "cofre do sistema indisponível; as chaves ficam em {}",
+                        file_vault.display()
+                    );
                 }
-                let vault: &dyn Vault = &FileVault::new(file_vault);
-                Identity::open_with_local(vault, user_id, state_file, local_name)
+                f(&FileVault::new(&file_vault))
             })
             .join()
-            .unwrap_or_else(|_| Err(crypto::Error::Vault("o cofre travou".into())))
+            .ok()
     })
 }
 
+pub struct E2ee {
+    user: UserId,
+    device: DeviceId,
+    profile: String,
+    account: Option<Account>,
+    /// A conta que acabamos de criar, esperando o servidor confirmar que foi
+    /// ela que ficou (`AccountKeys`).
+    creating_account: Option<Account>,
+    /// A senha digitada, até a conta abrir.
+    password: Option<String>,
+    /// Chaves das conversas, abertas, e as que chegaram antes da conta abrir.
+    keys: HashMap<ConversationId, Key>,
+    sealed_keys: Vec<ConversationKey>,
+    /// Pedidos de chave que chegaram antes da conta abrir.
+    needed: Vec<(ConversationId, UserId, Vec<u8>)>,
+    /// Conversas cuja chave nós criamos e esperamos voltar do servidor.
+    creating: HashSet<ConversationId>,
+    /// Texto das mensagens do modelo antigo que este aparelho tinha lido.
+    legacy: HashMap<MessageId, String>,
+    /// Prévia de link que veio cifrada junto do texto (`links.rs`).
+    previews: HashMap<MessageId, crate::links::Preview>,
+    /// Textos esperando a chave da conversa para sair.
+    outbox: HashMap<ConversationId, Vec<String>>,
+    /// Mensagens esperando a chave da conversa para abrir.
+    waiting: HashMap<MessageId, ConversationId>,
+}
+
 impl E2ee {
-    /// Abre as chaves de `user` neste perfil. A chave de assinatura fica no
-    /// cofre do sistema; sem cofre (um Linux sem Secret Service), num arquivo
-    /// na pasta de configuração.
-    ///
-    /// Cada aparelho tem as próprias chaves e o próprio estado (o arquivo
-    /// leva o id do aparelho): um aparelho novo, ou o mesmo tirado da conta
-    /// e entrado de novo, começa do zero.
+    /// Prepara as chaves de `user` neste perfil. A conta só abre no
+    /// [`E2ee::welcome`], com a chave guardada no aparelho ou com a senha.
     pub fn open(profile: &str, user: UserId, device: DeviceId) -> Result<Self, String> {
-        let user_id = credential(user, device);
-        // Sempre um arquivo novo por aparelho, mesmo no aparelho "da conta"
-        // (app que se atualizou): os grupos de antes de haver aparelhos
-        // foram recomeçados no servidor, e um grupo velho guardado aqui
-        // faria este aparelho ignorar o convite para o grupo novo.
-        let state_name = format!("{}.{}.mls", user.0, device.0);
-        let state_file = profile_file(profile, &state_name).ok_or("sem pasta de configuração")?;
-        // O texto já lido fica cifrado com a chave da conta (a de antes de
-        // haver vários aparelhos), não com a do aparelho: assim ele continua
-        // aberto quando este aparelho troca de chaves.
-        let local_name = user.0.to_string();
-        let file_vault = profile_file(profile, "cofre.json").ok_or("sem pasta de configuração")?;
-
-        let open = || open_identity(profile, &user_id, &state_file, &local_name, &file_vault);
-        let me = match open() {
-            Ok(me) => me,
-            // O arquivo de estado não abre (estragado, ou a chave do cofre
-            // mudou). Antes o app desistia: ficava sem chaves para sempre,
-            // toda mensagem aparecia como "[cifrada]" e a chamada não
-            // entrava, sem nada no log. Agora tenta a cópia do último início
-            // que abriu e, se nem ela abrir, começa do zero: o servidor ainda
-            // conta este aparelho nos grupos, o app vê que não tem o grupo e
-            // pede para entrar de novo (`RejoinGroup`).
-            Err(crypto::Error::Corrupted) => {
-                let broken = state_file.with_extension("mls.quebrado");
-                let backup = state_file.with_extension("mls.bak");
-                crate::diag::report(format!(
-                    "troca de chaves: o estado salvo deste aparelho não abre; \
-                     guardado em {} e tentando a cópia de segurança",
-                    broken.display()
-                ));
-                let _ = std::fs::rename(&state_file, &broken);
-                let restored = backup.exists() && std::fs::copy(&backup, &state_file).is_ok();
-                match restored.then(open) {
-                    Some(Ok(me)) => {
-                        crate::diag::report(
-                            "troca de chaves: abriu pela cópia de segurança; \
-                             buscando os commits que faltam"
-                                .to_string(),
-                        );
-                        me
-                    }
-                    _ => {
-                        let _ = std::fs::remove_file(&state_file);
-                        crate::diag::report(
-                            "troca de chaves: começando do zero; este aparelho entra \
-                             de novo nos grupos (o que chegar daqui pra frente abre)"
-                                .to_string(),
-                        );
-                        open().map_err(|err| err.to_string())?
-                    }
-                }
-            }
-            Err(err) => return Err(err.to_string()),
-        };
-        // Cópia do estado que acabou de abrir, para o caso acima.
-        if state_file.exists() {
-            let _ = std::fs::copy(&state_file, state_file.with_extension("mls.bak"));
-        }
-
-        let texts_file = profile_file(profile, &format!("{}.textos", user.0));
-        let texts = texts_file
-            .as_ref()
+        let texts: Option<PathBuf> = profile_file(profile, &format!("{}.textos", user.0));
+        let legacy = texts
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| me.open_local(&bytes).ok())
+            .and_then(|bytes| {
+                with_vault(profile, |vault| {
+                    crypto::open_local_with(vault, &user.0.to_string(), &bytes).ok()
+                })
+                .flatten()
+            })
             .and_then(|plain| serde_json::from_slice(&plain).ok())
             .unwrap_or_default();
-        Ok(Self::with_identity(me, user, device, texts, texts_file))
+        Ok(Self::empty(profile, user, device, legacy))
+    }
+
+    fn empty(
+        profile: &str,
+        user: UserId,
+        device: DeviceId,
+        legacy: HashMap<MessageId, String>,
+    ) -> Self {
+        Self {
+            user,
+            device,
+            profile: profile.to_string(),
+            account: None,
+            creating_account: None,
+            password: None,
+            keys: HashMap::new(),
+            sealed_keys: Vec::new(),
+            needed: Vec::new(),
+            creating: HashSet::new(),
+            legacy,
+            previews: HashMap::new(),
+            outbox: HashMap::new(),
+            waiting: HashMap::new(),
+        }
     }
 
     /// Só em memória, para os testes.
     #[cfg(test)]
     pub fn in_memory(user: UserId) -> Self {
-        Self::in_memory_on(user, DeviceId(user.0))
-    }
-
-    /// Só em memória, num aparelho que não é o "da conta".
-    #[cfg(test)]
-    pub fn in_memory_on(user: UserId, device: DeviceId) -> Self {
-        let me = Identity::in_memory(&credential(user, device)).unwrap();
-        Self::with_identity(me, user, device, HashMap::new(), None)
-    }
-
-    fn with_identity(
-        me: Identity,
-        user: UserId,
-        device: DeviceId,
-        texts: HashMap<MessageId, String>,
-        texts_file: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            me,
-            user,
-            device,
-            groups: HashMap::new(),
-            server: HashMap::new(),
-            texts,
-            texts_file,
-            sent: HashMap::new(),
-            previews: HashMap::new(),
-            outbox: HashMap::new(),
-            waiting: HashMap::new(),
-            creating: HashSet::new(),
-            claiming: HashSet::new(),
-            fetching: HashMap::new(),
-            rejoining: HashSet::new(),
-            failed_welcomes: HashMap::new(),
-            packages_replaced: false,
-        }
+        Self::empty("", user, DeviceId(user.0), HashMap::new())
     }
 
     pub fn user(&self) -> UserId {
@@ -277,358 +160,248 @@ impl E2ee {
         self.device
     }
 
-    /// O servidor disse quantos pacotes de chaves ainda temos lá.
-    pub fn key_package_stock(&mut self, count: u32, out: &mut Vec<ClientMessage>) {
-        // Na primeira vez da sessão troca tudo: o que está lá pode ser de
-        // outra instalação, e um welcome feito com aquilo não abriria aqui.
-        let replace = !self.packages_replaced;
-        let count = if replace { 0 } else { count };
-        if count >= KEY_PACKAGES_LOW {
+    /// A conta está aberta.
+    pub fn ready(&self) -> bool {
+        self.account.is_some()
+    }
+
+    /// A senha digitada no login ou no cadastro, para abrir a conta.
+    pub fn set_password(&mut self, password: String) {
+        self.password = Some(password);
+    }
+
+    fn vault_name(&self) -> String {
+        format!("{}/conta", self.user.0)
+    }
+
+    fn saved_key(&self) -> Option<Key> {
+        if self.profile.is_empty() {
+            return None;
+        }
+        let name = self.vault_name();
+        with_vault(&self.profile, |vault| vault.get(&name).ok().flatten())
+            .flatten()
+            .and_then(|key| key.try_into().ok())
+    }
+
+    fn save_key(&self, key: &Key) {
+        if self.profile.is_empty() {
             return;
         }
-        let packages: Result<Vec<Sealed>, _> = (count..KEY_PACKAGES)
-            .map(|_| self.me.key_package().map(Sealed))
-            .collect();
-        match packages {
-            Ok(packages) => {
-                // A parte secreta de cada pacote precisa estar salva antes de
-                // alguém usá-lo.
-                self.save();
-                self.packages_replaced = true;
-                out.push(ClientMessage::UploadKeyPackages { packages, replace });
-            }
-            Err(err) => {
-                crate::diag::report(format!("erro na troca de chaves, pacotes de chaves: {err}"))
-            }
+        let name = self.vault_name();
+        let saved = with_vault(&self.profile, |vault| vault.set(&name, key).is_ok());
+        if saved != Some(true) {
+            crate::diag::report("chaves: não deu para guardar a chave da conta neste aparelho");
         }
     }
 
-    /// Um `GroupState` chegou. Devolve `true` se a época do nosso grupo mudou.
-    pub fn group_state(
-        &mut self,
-        conversation: ConversationId,
-        info: ServerGroup,
-        out: &mut Vec<ClientMessage>,
-    ) -> bool {
-        let committer = info.committer == Some(self.device);
-        let in_group = info.members.contains(&self.device);
-        let empty = info.members.is_empty();
-        self.server.insert(conversation, info);
-        let mut changed = false;
-
-        if !in_group {
-            // Esperando a resposta da criação: o estado pode ser de antes dela.
-            if self.creating.contains(&conversation) {
-                return false;
-            }
-            // Fomos tirados, perdemos a corrida da criação, ou pedimos para
-            // entrar de novo: o grupo daqui não vale mais. Um grupo de época
-            // maior que a do estado é de um welcome que chegou depois dele.
-            // Grupo vazio no servidor: ele recomeçou o grupo (banco
-            // recomeçado, ou todos do grupo cifrado saíram). O grupo daqui,
-            // de qualquer época, não vale mais; guardado, ele faria este
-            // aparelho não criar o grupo novo nem aceitar o convite para ele,
-            // e a conversa ficava em "trocando chaves" para sempre.
-            let epoch = self.server[&conversation].epoch;
-            if self
-                .group(conversation)
-                .is_some_and(|g| empty || g.epoch() <= epoch)
-            {
-                self.forget(conversation);
-                changed = true;
-            }
-            if empty && committer {
-                match self.me.create_group(conversation.0.as_bytes()) {
-                    Ok(group) => {
-                        self.groups.insert(conversation, group);
-                        self.creating.insert(conversation);
-                        out.push(ClientMessage::Commit {
-                            conversation_id: conversation,
-                            epoch: 0,
-                            commit: None,
-                            welcome: None,
-                            added: vec![],
-                            removed: vec![],
-                        });
-                    }
-                    Err(err) => crate::diag::report(format!(
-                        "erro na troca de chaves, criar o grupo: {err}"
-                    )),
-                }
-            }
-            return changed;
-        }
-
-        let server_epoch = self.server[&conversation].epoch;
-        let Some(group) = self.group(conversation) else {
-            // O servidor diz que estamos no grupo, mas este aparelho não tem
-            // ele: pede para ser posto de novo.
-            self.rejoin(conversation, out);
-            return false;
-        };
-        if !group.is_active() {
-            self.forget(conversation);
-            self.rejoin(conversation, out);
-            return true;
-        }
-        let local_epoch = group.epoch();
-        if local_epoch > server_epoch {
-            // Mais à frente que o servidor: o grupo daqui é de antes de o
-            // servidor recomeçar o grupo. Entra de novo no grupo atual.
-            crate::diag::report(format!(
-                "troca de chaves: grupo daqui na época {local_epoch}, servidor na \
-                 {server_epoch}; entrando de novo"
-            ));
-            self.forget(conversation);
-            self.rejoin(conversation, out);
-            return true;
-        }
-        if local_epoch < server_epoch {
-            self.fetch(conversation, local_epoch, out);
-        } else if local_epoch == server_epoch && committer && !group.has_pending_commit() {
-            let info = &self.server[&conversation];
-            if !info.pending_add.is_empty() {
-                if self.claiming.insert(conversation) {
-                    out.push(ClientMessage::ClaimKeyPackages {
-                        conversation_id: conversation,
-                        device_ids: info.pending_add.clone(),
-                    });
-                }
-            } else if !info.pending_remove.is_empty() {
-                self.commit(conversation, &[], out);
-            }
-        }
-        self.flush(conversation, out);
-        changed
-    }
-
-    /// Chegaram os pacotes que pedimos: põe essas pessoas (e tira quem saiu).
-    pub fn key_packages(
-        &mut self,
-        conversation: ConversationId,
-        packages: Vec<KeyPackageOf>,
-        out: &mut Vec<ClientMessage>,
-    ) {
-        self.claiming.remove(&conversation);
-        let Some(info) = self.server.get(&conversation) else {
-            return;
-        };
-        let (epoch, committer) = (info.epoch, info.committer == Some(self.device));
-        let ready = committer
-            && self
-                .group(conversation)
-                .is_some_and(|g| g.epoch() == epoch && !g.has_pending_commit());
-        if !ready {
-            // Os pacotes se perdem; o próximo `GroupState` pede outros.
-            return;
-        }
-        self.commit(conversation, &packages, out);
-    }
-
-    /// Prepara e manda uma mudança: põe quem veio em `packages` e tira quem
-    /// está em `pending_remove`, além das folhas velhas de quem volta.
-    fn commit(
-        &mut self,
-        conversation: ConversationId,
-        packages: &[KeyPackageOf],
-        out: &mut Vec<ClientMessage>,
-    ) {
-        let info = &self.server[&conversation];
-        let group = self.groups.get_mut(&conversation).expect("conferido antes");
-        let in_tree = group.members();
-        let in_tree_has = |d: &DeviceId| {
-            let d = d.0.to_string();
-            in_tree.iter().any(|c| device_of(c) == d)
-        };
-        let mut removed = info.pending_remove.clone();
-        // Quem volta com pacote novo ainda pode ter a folha antiga na árvore.
-        removed.extend(
-            packages
-                .iter()
-                .map(|p| p.device_id)
-                .filter(|d| in_tree_has(d) && !info.pending_remove.contains(d)),
-        );
-        // As folhas da árvore desses aparelhos, pela credencial.
-        let leaves: Vec<String> = in_tree
-            .iter()
-            .filter(|c| removed.iter().any(|d| device_of(c) == d.0.to_string()))
-            .cloned()
-            .collect();
-        let epoch = group.epoch();
-        let result = group.commit(
-            &self.me,
-            &packages
-                .iter()
-                .map(|p| p.package.0.clone())
-                .collect::<Vec<_>>(),
-            &leaves,
-        );
-        match result {
-            Ok(pending) => {
-                self.save();
-                out.push(ClientMessage::Commit {
-                    conversation_id: conversation,
-                    epoch,
-                    commit: Some(Sealed(pending.commit)),
-                    welcome: pending.welcome.map(Sealed),
-                    added: packages.iter().map(|p| p.device_id).collect(),
-                    removed,
-                });
-            }
-            Err(err) => {
-                crate::diag::report(format!("erro na troca de chaves, mudar o grupo: {err}"))
-            }
-        }
-    }
-
-    /// O servidor aceitou a nossa mudança. `true`: a época mudou.
-    pub fn accepted(&mut self, conversation: ConversationId, out: &mut Vec<ClientMessage>) -> bool {
-        if self.creating.remove(&conversation) {
-            self.save();
-            return false;
-        }
-        let Some(group) = self.groups.get_mut(&conversation) else {
-            return false;
-        };
-        if let Err(err) = group.confirm(&self.me) {
-            crate::diag::report(format!(
-                "erro na troca de chaves, aplicar a mudança aceita: {err}"
-            ));
-            return false;
-        }
-        self.save();
-        self.flush(conversation, out);
-        true
-    }
-
-    /// Outra mudança chegou antes da nossa.
-    pub fn rejected(
-        &mut self,
-        conversation: ConversationId,
-        epoch: u64,
-        out: &mut Vec<ClientMessage>,
-    ) {
-        if self.creating.remove(&conversation) {
-            self.forget(conversation);
-            return;
-        }
-        let Some(group) = self.groups.get_mut(&conversation) else {
-            return;
-        };
-        let _ = group.discard(&self.me);
-        let local = group.epoch();
-        self.save();
-        if local < epoch {
-            self.fetch(conversation, local, out);
-        }
-    }
-
-    /// Fomos postos no grupo. `true`: temos grupo novo.
+    /// O `Welcome` chegou com a chave da conta que o servidor guarda (ou
+    /// nenhuma, numa conta que ainda não tem). Abre a conta com a chave
+    /// guardada aqui ou com a senha; sem nenhuma das duas, pede a senha.
+    /// Devolve as conversas que ficaram prontas.
     pub fn welcome(
         &mut self,
-        conversation: ConversationId,
-        epoch: u64,
-        welcome: &Sealed,
+        stored: Option<AccountKeys>,
         out: &mut Vec<ClientMessage>,
-    ) -> bool {
-        // Tenta sempre: um convite já usado (o servidor manda de novo os
-        // guardados) não tem mais o pacote de chaves e volta `UsedWelcome`
-        // sem mexer no grupo daqui. Antes, um grupo daqui de época igual ou
-        // maior fazia ignorar o convite sem tentar, e um grupo velho, de
-        // antes de o servidor recomeçar o grupo, prendia o aparelho fora do
-        // grupo novo ("trocando chaves" para sempre).
-        let has_group = self.group(conversation).is_some_and(|g| g.is_active());
-        match self.me.join(&welcome.0) {
-            Err(crypto::Error::UsedWelcome) if has_group => false,
-            Ok(group) => {
-                // O grupo velho, se havia, já foi trocado no estado salvo.
-                self.groups.insert(conversation, group);
-                self.rejoining.remove(&conversation);
-                self.failed_welcomes.remove(&conversation);
-                self.save();
-                if let Some(info) = self.server.get(&conversation)
-                    && info.epoch > epoch
+    ) -> Result<Vec<ConversationId>, NeedPassword> {
+        if self.account.is_some() {
+            return Ok(Vec::new());
+        }
+        match stored {
+            Some(keys) => {
+                let bundle = bundle_of(&keys);
+                if let Some(key) = self.saved_key()
+                    && let Ok(account) = Account::from_saved(&key, &bundle)
                 {
-                    self.fetch(conversation, epoch, out);
+                    return Ok(self.opened(account, out));
                 }
-                self.flush(conversation, out);
-                true
+                let Some(password) = self.password.clone() else {
+                    return Err(NeedPassword);
+                };
+                match Account::unlock(&password, &bundle) {
+                    Ok(account) => {
+                        self.save_key(account.key());
+                        Ok(self.opened(account, out))
+                    }
+                    Err(_) => {
+                        // A senha não abre a chave guardada (trocada por um
+                        // app antigo, ou recuperada por e-mail): chave nova;
+                        // os outros membros entregam as conversas de novo.
+                        crate::diag::report(
+                            "chaves: a senha não abre a chave da conta; criando outra",
+                        );
+                        self.create_account(&password, true, out);
+                        Ok(Vec::new())
+                    }
+                }
             }
-            Err(err) => {
-                // O pacote era de uma instalação anterior do app (ou de outro
-                // perfil com a mesma conta). Pede para ser posto de novo: os
-                // pacotes do servidor já são os deste aparelho.
-                crate::diag::report(format!("erro na troca de chaves, entrar no grupo: {err}"));
-                let tries = self.failed_welcomes.entry(conversation).or_default();
-                if *tries < WELCOME_RETRIES {
-                    *tries += 1;
-                    self.rejoining.remove(&conversation);
-                }
-                self.rejoin(conversation, out);
-                false
+            None => {
+                let Some(password) = self.password.clone() else {
+                    return Err(NeedPassword);
+                };
+                self.create_account(&password, false, out);
+                Ok(Vec::new())
             }
         }
     }
 
-    /// Commits que chegaram (um ao vivo, ou vários de um `FetchCommits`).
-    /// `true`: a época mudou.
-    pub fn commits(
+    fn create_account(&mut self, password: &str, replace: bool, out: &mut Vec<ClientMessage>) {
+        match Account::create(password) {
+            Ok((account, bundle)) => {
+                self.creating_account = Some(account);
+                out.push(ClientMessage::SetAccountKeys {
+                    keys: keys_of(bundle),
+                    replace,
+                });
+            }
+            Err(err) => crate::diag::report(format!("chaves: criar a chave da conta: {err}")),
+        }
+    }
+
+    /// O servidor disse qual chave da conta ficou (resposta ao
+    /// `SetAccountKeys`): a nossa, ou a de outro aparelho que criou antes.
+    pub fn account_keys(
+        &mut self,
+        keys: AccountKeys,
+        out: &mut Vec<ClientMessage>,
+    ) -> Vec<ConversationId> {
+        if self.account.is_some() {
+            return Vec::new();
+        }
+        let account = match self.creating_account.take() {
+            Some(mine) if mine.public().as_slice() == keys.public.0.as_slice() => Some(mine),
+            _ => self
+                .password
+                .as_deref()
+                .and_then(|password| Account::unlock(password, &bundle_of(&keys)).ok()),
+        };
+        match account {
+            Some(account) => {
+                self.save_key(account.key());
+                self.opened(account, out)
+            }
+            None => {
+                crate::diag::report("chaves: a chave da conta do servidor não abre com a senha");
+                Vec::new()
+            }
+        }
+    }
+
+    fn opened(&mut self, account: Account, out: &mut Vec<ClientMessage>) -> Vec<ConversationId> {
+        self.account = Some(account);
+        self.password = None;
+        let sealed = std::mem::take(&mut self.sealed_keys);
+        let mut ready = self.open_keys(sealed, out);
+        for (conversation, user, public) in std::mem::take(&mut self.needed) {
+            self.key_needed(conversation, user, &public, out);
+        }
+        ready.sort_by_key(|c| c.0);
+        ready.dedup();
+        ready
+    }
+
+    /// A mesma chave da conta trancada pela senha nova (`ChangePassword`).
+    pub fn rewrap(&self, password: &str) -> Option<AccountKeys> {
+        let bundle = self.account.as_ref()?.bundle(password).ok()?;
+        Some(keys_of(bundle))
+    }
+
+    /// Chegaram chaves de conversas. Devolve as conversas que ficaram prontas.
+    pub fn conversation_keys(
+        &mut self,
+        keys: Vec<ConversationKey>,
+        out: &mut Vec<ClientMessage>,
+    ) -> Vec<ConversationId> {
+        if self.account.is_none() {
+            self.sealed_keys.extend(keys);
+            return Vec::new();
+        }
+        self.open_keys(keys, out)
+    }
+
+    fn open_keys(
+        &mut self,
+        keys: Vec<ConversationKey>,
+        out: &mut Vec<ClientMessage>,
+    ) -> Vec<ConversationId> {
+        let Some(account) = &self.account else {
+            return Vec::new();
+        };
+        let mut ready = Vec::new();
+        for ConversationKey {
+            conversation_id,
+            sealed,
+        } in keys
+        {
+            match account.open_conversation_key(conversation_id.0.as_bytes(), &sealed.0) {
+                Ok(key) => {
+                    self.keys.insert(conversation_id, key);
+                    self.creating.remove(&conversation_id);
+                    ready.push(conversation_id);
+                }
+                Err(err) => {
+                    crate::diag::report(format!("chaves: a chave de uma conversa não abriu: {err}"))
+                }
+            }
+        }
+        for conversation in &ready {
+            self.flush(*conversation, out);
+        }
+        ready
+    }
+
+    /// `user` ainda não tem a chave da conversa: se somos nós, criamos uma
+    /// (o servidor diz que ninguém tem); se temos, entregamos.
+    pub fn key_needed(
         &mut self,
         conversation: ConversationId,
-        commits: &[EpochCommit],
-        fetched: bool,
+        user: UserId,
+        public: &[u8],
         out: &mut Vec<ClientMessage>,
-    ) -> bool {
-        if fetched {
-            self.fetching.remove(&conversation);
+    ) {
+        if self.account.is_none() {
+            self.needed.push((conversation, user, public.to_vec()));
+            return;
         }
-        let mut changed = false;
-        for commit in commits {
-            let Some(group) = self.group(conversation) else {
-                return changed;
-            };
-            let local = group.epoch();
-            if commit.epoch < local {
-                continue;
-            }
-            if commit.epoch > local {
-                // Faltou algum no meio: pede a partir de onde estamos.
-                self.fetch(conversation, local, out);
-                break;
-            }
-            let group = self.groups.get_mut(&conversation).expect("carregado acima");
-            match group.receive(&self.me, &commit.commit.0) {
-                Ok(_) => changed = true,
-                Err(err) => {
-                    crate::diag::report(format!("erro na troca de chaves, aplicar commit: {err}"));
-                    self.forget(conversation);
-                    self.rejoin(conversation, out);
-                    return true;
+        let key = match self.keys.get(&conversation) {
+            Some(key) => *key,
+            None if user == self.user && self.creating.insert(conversation) => {
+                match account::new_key() {
+                    Ok(key) => key,
+                    Err(err) => {
+                        crate::diag::report(format!("chaves: criar a chave da conversa: {err}"));
+                        return;
+                    }
                 }
             }
-            if !group.is_active() {
-                // O commit nos tirou do grupo.
-                self.forget(conversation);
-                return true;
-            }
+            None => return,
+        };
+        match account::seal_to(public, conversation.0.as_bytes(), &key) {
+            Ok(sealed) => out.push(ClientMessage::ShareConversationKey {
+                conversation_id: conversation,
+                user_id: user,
+                sealed: Sealed(sealed),
+            }),
+            Err(err) => crate::diag::report(format!("chaves: entregar a chave da conversa: {err}")),
         }
-        if changed {
-            self.save();
-            // Alcançamos a época do servidor: talvez sejamos nós a mudar algo.
-            if let Some(info) = self.server.get(&conversation).cloned()
-                && self
-                    .group(conversation)
-                    .is_some_and(|g| g.epoch() == info.epoch)
-            {
-                self.group_state(conversation, info, out);
-            }
-            self.flush(conversation, out);
-        }
-        changed
     }
 
-    /// Cifra e manda, ou guarda até o grupo ficar pronto. `Err` com o motivo
-    /// para a tela quando nem dá para guardar.
+    /// A conversa já tem chave neste aparelho.
+    #[cfg(test)]
+    pub fn has_key(&self, conversation: ConversationId) -> bool {
+        self.keys.contains_key(&conversation)
+    }
+
+    fn check_length(text: &str) -> Result<(), String> {
+        if crate::links::split(text).0.chars().count() > MAX_MESSAGE_CHARS {
+            return Err(format!(
+                "A mensagem passou de {MAX_MESSAGE_CHARS} caracteres."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cifra e manda, ou guarda até a chave da conversa chegar.
     pub fn send(
         &mut self,
         conversation: ConversationId,
@@ -639,90 +412,64 @@ impl E2ee {
         if text.is_empty() {
             return Ok(());
         }
-        if crate::links::split(&text).0.chars().count() > MAX_MESSAGE_CHARS {
-            return Err(format!(
-                "A mensagem passou de {MAX_MESSAGE_CHARS} caracteres."
-            ));
-        }
+        Self::check_length(&text)?;
         self.outbox.entry(conversation).or_default().push(text);
         self.flush(conversation, out);
         Ok(())
     }
 
-    /// Cifra o texto novo de uma mensagem já enviada (`EditMessage`). Ao
-    /// contrário de `send`, não guarda para depois: ou o grupo está pronto
-    /// e sai agora, ou avisa para tentar de novo.
+    /// Cifra o texto novo de uma mensagem já enviada (`EditMessage`).
     pub fn seal(&mut self, conversation: ConversationId, text: &str) -> Result<Sealed, String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("A mensagem está vazia.".into());
         }
-        if crate::links::split(text).0.chars().count() > MAX_MESSAGE_CHARS {
-            return Err(format!(
-                "A mensagem passou de {MAX_MESSAGE_CHARS} caracteres."
-            ));
-        }
-        if !self.ready(conversation) {
-            return Err("trocando chaves... tente editar de novo em instantes".into());
-        }
-        let group = self.groups.get_mut(&conversation).expect("pronto");
-        let sealed = group
-            .encrypt(&self.me, text.as_bytes())
-            .map_err(|err| format!("não deu para cifrar: {err}"))?;
-        // O MLS não decifra a própria mensagem: quando ela voltar editada,
-        // `reveal` acha o texto aqui.
-        self.sent.insert(sealed.clone(), text.to_string());
-        self.save();
-        Ok(Sealed(sealed))
+        Self::check_length(text)?;
+        let key = self
+            .keys
+            .get(&conversation)
+            .ok_or("a chave desta conversa ainda não chegou; tente de novo em instantes")?;
+        account::seal_text(
+            key,
+            conversation.0.as_bytes(),
+            self.user.0.as_bytes(),
+            text.as_bytes(),
+        )
+        .map(Sealed)
+        .map_err(|err| format!("não deu para cifrar: {err}"))
     }
 
-    /// A mensagem foi editada: o texto guardado era o antigo. Sem isto,
-    /// `reveal` devolveria ele em vez de abrir o `sealed` novo.
+    /// A mensagem foi editada: a cópia antiga do texto não vale mais.
     pub fn forget_text(&mut self, id: MessageId) {
-        self.texts.remove(&id);
+        self.legacy.remove(&id);
     }
 
-    /// Quantas mensagens estão esperando a troca de chaves.
+    /// Quantas mensagens estão esperando a chave da conversa.
     pub fn queued(&self) -> usize {
         self.outbox.values().map(Vec::len).sum()
     }
 
-    /// O grupo está na época do servidor, sem mudança pendente e com todo
-    /// mundo que dá para pôr já dentro (senão quem falta não leria).
-    fn ready(&mut self, conversation: ConversationId) -> bool {
-        let Some(epoch) = self
-            .server
-            .get(&conversation)
-            .filter(|s| s.pending_add.is_empty())
-            .map(|s| s.epoch)
-        else {
-            return false;
-        };
-        self.group(conversation)
-            .is_some_and(|g| g.is_active() && !g.has_pending_commit() && g.epoch() == epoch)
-    }
-
     fn flush(&mut self, conversation: ConversationId, out: &mut Vec<ClientMessage>) {
-        if !self.ready(conversation) {
+        let Some(key) = self.keys.get(&conversation) else {
             return;
-        }
+        };
         let Some(texts) = self.outbox.remove(&conversation) else {
             return;
         };
-        let group = self.groups.get_mut(&conversation).expect("pronto");
         for text in texts {
-            match group.encrypt(&self.me, text.as_bytes()) {
-                Ok(sealed) => {
-                    self.sent.insert(sealed.clone(), text);
-                    out.push(ClientMessage::SendMessage {
-                        conversation_id: conversation,
-                        sealed: Sealed(sealed),
-                    });
-                }
+            match account::seal_text(
+                key,
+                conversation.0.as_bytes(),
+                self.user.0.as_bytes(),
+                text.as_bytes(),
+            ) {
+                Ok(sealed) => out.push(ClientMessage::SendMessage {
+                    conversation_id: conversation,
+                    sealed: Sealed(sealed),
+                }),
                 Err(err) => eprintln!("cifrar: {err}"),
             }
         }
-        self.save();
     }
 
     /// Preenche o `text` de uma mensagem que veio do servidor.
@@ -730,65 +477,32 @@ impl E2ee {
         let Some(sealed) = &message.sealed else {
             return;
         };
-        if let Some(text) = self.texts.get(&message.id).cloned() {
-            self.show(message, &text);
-            return;
-        }
-        if message.author_id == self.user
-            && let Some(text) = self.sent.remove(&sealed.0)
-        {
-            // O MLS não decifra a própria mensagem: o texto é o que mandamos.
-            self.remember(message.id, &text);
-            self.show(message, &text);
-            return;
-        }
-        // Daqui para baixo, mesmo sendo da própria conta: foi mandada de
-        // outro aparelho, que é outro membro do grupo, e decifra como a de
-        // qualquer pessoa. (Uma deste aparelho sem a cópia, de antes de
-        // reinstalar, não abre e fica como ilegível.)
-        if self.group(message.conversation_id).is_none() {
-            // Este aparelho está entrando (de novo) no grupo: a mensagem pode
-            // ser da época em que ele vai entrar. Espera o welcome e tenta de
-            // novo; se for de antes dele, aí sim fica ilegível.
-            let conversation = message.conversation_id;
-            let joining = self.rejoining.contains(&conversation)
-                || self
-                    .server
-                    .get(&conversation)
-                    .is_some_and(|info| info.pending_add.contains(&self.device));
-            if joining {
-                self.waiting.insert(message.id, conversation);
-                message.text = DECRYPTING.into();
-            } else {
-                self.waiting.remove(&message.id);
-                message.text = UNREADABLE.into();
+        if !account::is_text(&sealed.0) {
+            // Do modelo antigo (MLS): só a cópia lida antes.
+            let text = self.legacy.get(&message.id).cloned();
+            match text {
+                Some(text) => self.show(message, &text),
+                None => message.text = OLD.into(),
             }
             return;
         }
-        let group = self
-            .groups
-            .get_mut(&message.conversation_id)
-            .expect("carregado acima");
-        match group.receive(&self.me, &sealed.0) {
-            Ok(Received::Text { from, text }) => {
-                self.waiting.remove(&message.id);
-                let text = if user_of(&from) == message.author_id.0.to_string() {
-                    String::from_utf8_lossy(&text).into_owned()
-                } else {
-                    FORGED.into()
-                };
-                self.save();
-                self.remember(message.id, &text);
+        let Some(key) = self.keys.get(&message.conversation_id) else {
+            self.waiting.insert(message.id, message.conversation_id);
+            message.text = DECRYPTING.into();
+            return;
+        };
+        self.waiting.remove(&message.id);
+        match account::open_text(
+            key,
+            message.conversation_id.0.as_bytes(),
+            message.author_id.0.as_bytes(),
+            &sealed.0,
+        ) {
+            Ok(text) => {
+                let text = String::from_utf8_lossy(&text).into_owned();
                 self.show(message, &text);
             }
-            Err(crypto::Error::FutureEpoch) => {
-                self.waiting.insert(message.id, message.conversation_id);
-                message.text = DECRYPTING.into();
-            }
-            Ok(_) | Err(_) => {
-                self.waiting.remove(&message.id);
-                message.text = UNREADABLE.into();
-            }
+            Err(_) => message.text = UNREADABLE.into(),
         }
     }
 
@@ -811,138 +525,24 @@ impl E2ee {
         self.previews.get(&id)
     }
 
-    /// A mensagem ainda espera um commit para abrir.
+    /// A mensagem ainda espera a chave da conversa para abrir.
     pub fn is_waiting(&self, id: MessageId) -> bool {
         self.waiting.contains_key(&id)
     }
 
-    /// Conversas em que algo está parado esperando a troca de chaves: texto
-    /// na fila para sair, mensagem recebida que ainda não abre, este
-    /// aparelho esperando ser posto (de novo) no grupo, ou mudança pendente
-    /// que cabe a outra pessoa fazer. O app cutuca o servidor por elas
-    /// (`NudgeGroup`) a cada ping; se quem devia agir não agiu, a vez passa.
-    pub fn stuck(&self) -> Vec<ConversationId> {
-        let mut stuck: Vec<ConversationId> = self
-            .outbox
-            .iter()
-            .filter(|(_, texts)| !texts.is_empty())
-            .map(|(id, _)| *id)
-            .chain(self.waiting.values().copied())
-            .chain(self.rejoining.iter().copied())
-            .chain(self.server.iter().filter_map(|(id, info)| {
-                let waiting_for_me = info.pending_add.contains(&self.device);
-                let someone_else = info.committer != Some(self.device)
-                    && (info.members.is_empty()
-                        || !info.pending_add.is_empty()
-                        || !info.pending_remove.is_empty());
-                (waiting_for_me || someone_else).then_some(*id)
-            }))
-            .collect();
-        stuck.sort_by_key(|id| id.0);
-        stuck.dedup();
-        stuck
-    }
-
-    /// Saímos da conversa: o grupo daqui some.
+    /// Saímos da conversa: a chave daqui some.
     pub fn forget(&mut self, conversation: ConversationId) {
-        self.groups.remove(&conversation);
-        if let Err(err) = self.me.delete_group(conversation.0.as_bytes()) {
-            eprintln!("apagar o grupo: {err}");
-        }
-        self.save();
+        self.keys.remove(&conversation);
+        self.outbox.remove(&conversation);
     }
 
-    /// A chave da época atual do grupo, para o SFrame da chamada (F2-09).
-    /// `None` enquanto o grupo não está pronto.
+    /// A chave da mídia da chamada, tirada da chave da conversa. `None`
+    /// enquanto ela não chegou.
     pub fn media_key(&mut self, conversation: ConversationId) -> Option<(u64, Vec<u8>)> {
-        self.group(conversation)?;
-        let group = &self.groups[&conversation];
-        let epoch = group.epoch();
-        let key = group
-            .export_secret(&self.me, crate::sframe::KEY_LABEL, crate::sframe::KEY_LEN)
-            .ok()?;
-        Some((epoch, key))
-    }
-
-    /// O grupo da conversa, do mapa ou do estado salvo.
-    fn group(&mut self, conversation: ConversationId) -> Option<&Group> {
-        if !self.groups.contains_key(&conversation) {
-            match self.me.load_group(conversation.0.as_bytes()) {
-                Ok(Some(group)) => {
-                    self.groups.insert(conversation, group);
-                }
-                Ok(None) => return None,
-                Err(err) => {
-                    crate::diag::report(format!("erro na troca de chaves, abrir o grupo: {err}"));
-                    return None;
-                }
-            }
-        }
-        self.groups.get(&conversation)
-    }
-
-    /// A conexão com o servidor voltou: as respostas que esperávamos podem
-    /// ter se perdido, então pode pedir tudo de novo.
-    pub fn reconnected(&mut self) {
-        self.fetching.clear();
-        self.claiming.clear();
-        self.rejoining.clear();
-    }
-
-    /// Durante uma chamada: confere com o servidor se perdemos algum commit
-    /// do grupo. A chave da chamada vem da época do grupo; um aparelho que
-    /// ficou para trás cifra e decifra com a chave velha, e os outros não o
-    /// ouvem (nem ele os ouve). Sem grupo, pede para entrar de novo.
-    pub fn catch_up(&mut self, conversation: ConversationId, out: &mut Vec<ClientMessage>) {
-        let local = match self.group(conversation) {
-            Some(group) if group.is_active() => group.epoch(),
-            _ => {
-                self.rejoin(conversation, out);
-                return;
-            }
-        };
-        self.fetch(conversation, local, out);
-    }
-
-    fn fetch(&mut self, conversation: ConversationId, from: u64, out: &mut Vec<ClientMessage>) {
-        let now = Instant::now();
-        let asked = self.fetching.get(&conversation);
-        if asked.is_none_or(|at| now.duration_since(*at) >= REFETCH) {
-            self.fetching.insert(conversation, now);
-            out.push(ClientMessage::FetchCommits {
-                conversation_id: conversation,
-                from,
-            });
-        }
-    }
-
-    fn rejoin(&mut self, conversation: ConversationId, out: &mut Vec<ClientMessage>) {
-        if self.rejoining.insert(conversation) {
-            out.push(ClientMessage::RejoinGroup {
-                conversation_id: conversation,
-            });
-        }
-    }
-
-    fn remember(&mut self, id: MessageId, text: &str) {
-        self.texts.insert(id, text.to_string());
-        let Some(path) = &self.texts_file else {
-            return;
-        };
-        let saved = serde_json::to_vec(&self.texts)
+        let key = self.keys.get(&conversation)?;
+        account::media_key(key, crate::sframe::KEY_LEN)
             .ok()
-            .and_then(|plain| self.me.seal_local(&plain).ok());
-        if let Some(bytes) = saved
-            && let Err(err) = crypto::write_durably(path, &bytes)
-        {
-            eprintln!("salvar os textos lidos: {err}");
-        }
-    }
-
-    fn save(&self) {
-        if let Err(err) = self.me.save() {
-            crate::diag::report(format!("erro na troca de chaves, salvar as chaves: {err}"));
-        }
+            .map(|secret| (0, secret))
     }
 }
 
@@ -953,11 +553,6 @@ mod tests {
 
     fn user(n: u128) -> UserId {
         UserId(Uuid::from_u128(n))
-    }
-
-    /// O aparelho "da conta" (o de um app sem `Hello`).
-    fn dev(user: UserId) -> DeviceId {
-        DeviceId(user.0)
     }
 
     fn take(out: &mut Vec<ClientMessage>) -> Vec<ClientMessage> {
@@ -984,453 +579,188 @@ mod tests {
         }
     }
 
-    /// O caminho inteiro que o servidor conduz: criar, pôr a outra pessoa,
-    /// mandar e ler, com a mensagem esperando enquanto o grupo não existe.
-    #[test]
-    fn duas_pessoas_criam_o_grupo_e_conversam() {
-        let conv = ConversationId(Uuid::from_u128(77));
-        let (a, b) = (user(1), user(2));
-        let mut ana = E2ee::in_memory(a);
-        let mut bia = E2ee::in_memory(b);
-        let mut out = Vec::new();
-
-        // Pacotes publicados.
-        bia.key_package_stock(0, &mut out);
-        let [ClientMessage::UploadKeyPackages { packages, .. }] = &take(&mut out)[..] else {
-            panic!()
-        };
-        assert_eq!(packages.len(), KEY_PACKAGES as usize);
-        let bia_package = packages[0].clone();
-
-        // Ana escreve antes de existir grupo: a mensagem espera.
-        ana.send(conv, "  oi bia  ".into(), &mut out).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(ana.queued(), 1);
-
-        // O grupo não existe e Ana é quem cria.
-        let state = |epoch, members: Vec<UserId>, pending_add: Vec<UserId>| ServerGroup {
-            epoch,
-            members: members.into_iter().map(dev).collect(),
-            pending_add: pending_add.into_iter().map(dev).collect(),
-            pending_remove: vec![],
-            committer: Some(dev(a)),
-        };
-        ana.group_state(conv, state(0, vec![], vec![a, b]), &mut out);
-        assert!(matches!(
-            &take(&mut out)[..],
-            [ClientMessage::Commit {
-                epoch: 0,
-                commit: None,
-                ..
-            }]
-        ));
-        assert!(!ana.accepted(conv, &mut out));
-        // Bia não é a escolhida: não faz nada.
-        bia.group_state(conv, state(0, vec![a], vec![b]), &mut out);
-        assert!(out.is_empty());
-
-        ana.group_state(conv, state(0, vec![a], vec![b]), &mut out);
-        // Grupo criado, mas Bia ainda falta: a mensagem continua esperando.
-        let sent = take(&mut out);
-        assert!(
-            matches!(&sent[..], [ClientMessage::ClaimKeyPackages { device_ids, .. }] if *device_ids == [dev(b)])
-        );
-        ana.key_packages(
-            conv,
-            vec![KeyPackageOf {
-                device_id: dev(b),
-                package: bia_package,
-            }],
-            &mut out,
-        );
-        let [
-            ClientMessage::Commit {
-                epoch: 0,
-                welcome: Some(welcome),
-                added,
-                ..
-            },
-        ] = &take(&mut out)[..]
-        else {
-            panic!()
-        };
-        assert_eq!(*added, [dev(b)]);
-        // Com a mudança pendente, nada é cifrado.
-        ana.send(conv, "segunda".into(), &mut out).unwrap();
-        assert!(out.is_empty());
-        assert!(ana.accepted(conv, &mut out));
-        ana.group_state(conv, state(1, vec![a, b], vec![]), &mut out);
-        let sent = take(&mut out);
-        let [
-            ClientMessage::SendMessage { sealed: first, .. },
-            ClientMessage::SendMessage { sealed, .. },
-        ] = &sent[..]
-        else {
-            panic!("{sent:?}")
-        };
-        assert_eq!(ana.queued(), 0);
-
-        assert!(bia.welcome(conv, 1, welcome, &mut out));
-        bia.group_state(conv, state(1, vec![a, b], vec![]), &mut out);
-        assert!(out.is_empty());
-        let mut received = message(9, conv, a, first);
-        bia.reveal(&mut received);
-        assert_eq!(received.text, "oi bia");
-        let mut received = message(10, conv, a, sealed);
-        bia.reveal(&mut received);
-        assert_eq!(received.text, "segunda");
-        // De novo (o histórico chega depois): vem da cópia guardada.
-        let mut again = message(10, conv, a, sealed);
-        bia.reveal(&mut again);
-        assert_eq!(again.text, "segunda");
-        // A própria mensagem volta do servidor: o texto é o que foi mandado.
-        let mut own = message(10, conv, a, sealed);
-        ana.reveal(&mut own);
-        assert_eq!(own.text, "segunda");
-        // O servidor dizendo que foi outra pessoa: não cola.
-        let sealed = {
-            bia.send(conv, "eu".into(), &mut out).unwrap();
-            let [ClientMessage::SendMessage { sealed, .. }] = &take(&mut out)[..] else {
-                panic!()
-            };
-            sealed.clone()
-        };
-        let mut forged = message(11, conv, user(3), &sealed);
-        ana.reveal(&mut forged);
-        assert_eq!(forged.text, FORGED);
-
-        // As duas exportam a mesma chave de mídia.
-        assert_eq!(ana.media_key(conv), bia.media_key(conv));
-        assert_eq!(ana.media_key(conv).unwrap().0, 1);
-
-        // Muito longo é recusado antes de cifrar.
-        assert!(
-            ana.send(conv, "a".repeat(MAX_MESSAGE_CHARS + 1), &mut out)
-                .is_err()
-        );
+    /// Um servidor de mentira, só com o que `keys.rs` guarda.
+    #[derive(Default)]
+    struct Server {
+        accounts: HashMap<UserId, AccountKeys>,
+        keys: HashMap<(ConversationId, UserId), Sealed>,
     }
 
-    /// O arquivo de estado zerado (o PC desligou bem na hora de salvar):
-    /// o app abre pela cópia de segurança e, sem ela, começa do zero, em vez
-    /// de ficar sem chaves para sempre.
-    #[test]
-    fn estado_zerado_abre_pela_copia_ou_do_zero() {
-        let profile = format!("teste-zerado-{}", Uuid::new_v4().simple());
-        let (u, d) = (user(5), DeviceId(Uuid::from_u128(5)));
-        let state = profile_file(&profile, &format!("{}.{}.mls", u.0, d.0)).unwrap();
-        let backup = state.with_extension("mls.bak");
-        let conv = ConversationId(Uuid::from_u128(90));
-        let mut out = Vec::new();
-
-        let mut e2ee = E2ee::open(&profile, u, d).unwrap();
-        e2ee.key_package_stock(0, &mut out);
-        e2ee.me.create_group(conv.0.as_bytes()).unwrap();
-        e2ee.save();
-        drop(e2ee);
-        // Abre de novo: o estado bom vira a cópia de segurança.
-        drop(E2ee::open(&profile, u, d).unwrap());
-        assert!(backup.exists());
-
-        let zeros = vec![0u8; std::fs::metadata(&state).unwrap().len() as usize];
-        std::fs::write(&state, &zeros).unwrap();
-        let mut e2ee = E2ee::open(&profile, u, d).expect("abre pela cópia");
-        assert!(e2ee.group(conv).is_some(), "o grupo veio da cópia");
-        drop(e2ee);
-
-        std::fs::write(&state, &zeros).unwrap();
-        std::fs::write(&backup, &zeros).unwrap();
-        let mut e2ee = E2ee::open(&profile, u, d).expect("começa do zero");
-        assert!(e2ee.group(conv).is_none());
-        drop(e2ee);
-
-        let dir = state.parent().unwrap();
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&profile) {
-                let _ = std::fs::remove_file(entry.path());
+    impl Server {
+        /// Trata o que o app mandou e devolve o que o servidor responderia
+        /// a ele (e entrega as chaves às outras pessoas em `others`).
+        fn handle(
+            &mut self,
+            from: UserId,
+            sent: Vec<ClientMessage>,
+            apps: &mut [(&mut E2ee, UserId)],
+        ) {
+            let mut queue: Vec<(UserId, ClientMessage)> =
+                sent.into_iter().map(|m| (from, m)).collect();
+            while let Some((from, msg)) = queue.pop() {
+                let mut out = Vec::new();
+                match msg {
+                    ClientMessage::SetAccountKeys { keys, replace } => {
+                        if replace {
+                            self.accounts.remove(&from);
+                        }
+                        let stored = self.accounts.entry(from).or_insert(keys).clone();
+                        for (app, id) in apps.iter_mut() {
+                            if *id == from {
+                                app.account_keys(stored.clone(), &mut out);
+                            }
+                        }
+                    }
+                    ClientMessage::ShareConversationKey {
+                        conversation_id,
+                        user_id,
+                        sealed,
+                    } => {
+                        self.keys
+                            .entry((conversation_id, user_id))
+                            .or_insert(sealed.clone());
+                        for (app, id) in apps.iter_mut() {
+                            if *id == user_id {
+                                app.conversation_keys(
+                                    vec![ConversationKey {
+                                        conversation_id,
+                                        sealed: sealed.clone(),
+                                    }],
+                                    &mut out,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                queue.extend(out.into_iter().map(|m| (from, m)));
             }
         }
     }
 
     #[test]
-    fn pedido_de_commits_perdido_pede_de_novo() {
-        let conv = ConversationId(Uuid::from_u128(78));
-        let mut e2ee = E2ee::in_memory(user(1));
+    fn conta_nova_cria_chave_e_outro_aparelho_le_o_historico_com_a_senha() {
+        let conv = ConversationId(Uuid::from_u128(77));
+        let (a, b) = (user(1), user(2));
+        let mut server = Server::default();
         let mut out = Vec::new();
-        let fetches = |out: &mut Vec<ClientMessage>| {
-            take(out)
-                .into_iter()
-                .filter(|m| matches!(m, ClientMessage::FetchCommits { .. }))
-                .count()
-        };
-        e2ee.fetch(conv, 3, &mut out);
-        e2ee.fetch(conv, 3, &mut out);
-        assert_eq!(fetches(&mut out), 1, "pede uma vez enquanto espera");
-        // A conexão caiu antes da resposta: ao voltar, pede de novo.
-        e2ee.reconnected();
-        e2ee.fetch(conv, 3, &mut out);
-        assert_eq!(fetches(&mut out), 1);
-        // Sem resposta por mais de REFETCH, também pede de novo.
-        e2ee.fetching
-            .insert(conv, Instant::now() - REFETCH - Duration::from_secs(1));
-        e2ee.fetch(conv, 3, &mut out);
-        assert_eq!(fetches(&mut out), 1);
-    }
 
-    #[test]
-    fn na_chamada_sem_grupo_pede_para_entrar_de_novo() {
-        let conv = ConversationId(Uuid::from_u128(79));
-        let mut e2ee = E2ee::in_memory(user(1));
-        let mut out = Vec::new();
-        e2ee.catch_up(conv, &mut out);
-        assert!(matches!(
-            take(&mut out).as_slice(),
-            [ClientMessage::RejoinGroup { .. }]
-        ));
-    }
+        // Ana e Bia entram pela primeira vez: criam a chave da conta.
+        let mut ana = E2ee::in_memory(a);
+        ana.set_password("senha da ana".into());
+        assert!(ana.welcome(None, &mut out).unwrap().is_empty());
+        server.handle(a, take(&mut out), &mut [(&mut ana, a)]);
+        assert!(ana.ready());
+        let mut bia = E2ee::in_memory(b);
+        bia.set_password("senha da bia".into());
+        bia.welcome(None, &mut out).unwrap();
+        server.handle(b, take(&mut out), &mut [(&mut bia, b)]);
 
-    /// A mesma conta em dois computadores: cada um é um membro do grupo, o
-    /// que um manda o outro lê, e quem manda do outro aparelho não é tido
-    /// como falsificação (a conta da credencial é a do autor).
-    #[test]
-    fn dois_aparelhos_da_mesma_conta_leem_um_ao_outro() {
-        let conv = ConversationId(Uuid::from_u128(80));
-        let (ana, bia) = (user(1), user(2));
-        let (sala, note, bia_pc) = (
-            DeviceId(Uuid::from_u128(11)),
-            DeviceId(Uuid::from_u128(12)),
-            DeviceId(Uuid::from_u128(21)),
-        );
-        let mut on_sala = E2ee::in_memory_on(ana, sala);
-        let mut on_note = E2ee::in_memory_on(ana, note);
-        let mut on_bia = E2ee::in_memory_on(bia, bia_pc);
-        let mut out = Vec::new();
-        let package = |e: &mut E2ee, out: &mut Vec<ClientMessage>| {
-            e.key_package_stock(0, out);
-            let [ClientMessage::UploadKeyPackages { packages, .. }] = &take(out)[..] else {
-                panic!()
-            };
-            packages[0].clone()
-        };
-        let note_package = package(&mut on_note, &mut out);
-        let bia_package = package(&mut on_bia, &mut out);
-        let state = |epoch, members: Vec<DeviceId>, pending_add: Vec<DeviceId>| ServerGroup {
-            epoch,
-            members,
-            pending_add,
-            pending_remove: vec![],
-            committer: Some(sala),
-        };
+        // Ana escreve antes de haver chave: espera.
+        ana.send(conv, "oi bia".into(), &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(ana.queued(), 1);
 
-        on_sala.group_state(conv, state(0, vec![], vec![sala, note, bia_pc]), &mut out);
-        take(&mut out);
-        on_sala.accepted(conv, &mut out);
-        on_sala.group_state(conv, state(0, vec![sala], vec![note, bia_pc]), &mut out);
+        // Ninguém tem a chave: o servidor pede a cada um que crie; a de Ana
+        // chega primeiro e vale.
+        let public = |s: &Server, u: UserId| s.accounts[&u].public.0.clone();
+        ana.key_needed(conv, a, &public(&server, a), &mut out);
         let sent = take(&mut out);
-        assert!(
-            matches!(&sent[..], [ClientMessage::ClaimKeyPackages { device_ids, .. }] if *device_ids == [note, bia_pc])
-        );
-        on_sala.key_packages(
-            conv,
-            vec![
-                KeyPackageOf {
-                    device_id: note,
-                    package: note_package,
-                },
-                KeyPackageOf {
-                    device_id: bia_pc,
-                    package: bia_package,
-                },
-            ],
+        server.handle(a, sent, &mut [(&mut ana, a)]);
+        assert!(ana.has_key(conv));
+        // A mensagem que esperava saiu.
+        let sent = take(&mut out);
+        assert!(sent.is_empty(), "o flush sai pelo servidor de mentira");
+        // Bia ainda não tem: Ana entrega.
+        ana.key_needed(conv, b, &public(&server, b), &mut out);
+        let sent = take(&mut out);
+        server.handle(a, sent, &mut [(&mut ana, a), (&mut bia, b)]);
+        assert!(bia.has_key(conv));
+
+        let sealed = bia.seal(conv, "oi ana").unwrap();
+        let mut at_ana = message(1, conv, b, &sealed);
+        ana.reveal(&mut at_ana);
+        assert_eq!(at_ana.text, "oi ana");
+        // A própria mensagem também abre.
+        let mut own = message(1, conv, b, &sealed);
+        bia.reveal(&mut own);
+        assert_eq!(own.text, "oi ana");
+        // Autor trocado pelo servidor: não abre.
+        let mut forged = message(1, conv, a, &sealed);
+        ana.reveal(&mut forged);
+        assert_eq!(forged.text, UNREADABLE);
+
+        // Bia entra de outro computador, só com a senha: lê o histórico.
+        let mut other_pc = E2ee::in_memory(b);
+        other_pc.set_password("senha da bia".into());
+        let stored = server.accounts[&b].clone();
+        other_pc.welcome(Some(stored), &mut out).unwrap();
+        assert!(other_pc.ready());
+        let mut history = message(1, conv, b, &sealed);
+        other_pc.reveal(&mut history);
+        assert_eq!(history.text, DECRYPTING, "espera a chave da conversa");
+        let key = server.keys[&(conv, b)].clone();
+        let ready = other_pc.conversation_keys(
+            vec![ConversationKey {
+                conversation_id: conv,
+                sealed: key,
+            }],
             &mut out,
         );
+        assert_eq!(ready, [conv]);
+        assert!(other_pc.is_waiting(MessageId(1)));
+        other_pc.reveal(&mut history);
+        assert_eq!(history.text, "oi ana");
+
+        // Sem senha e sem chave guardada: pede a senha.
+        let mut no_password = E2ee::in_memory(b);
+        assert_eq!(
+            no_password.welcome(Some(server.accounts[&b].clone()), &mut out),
+            Err(NeedPassword)
+        );
+
+        // Todos têm a mesma chave de chamada.
+        assert_eq!(ana.media_key(conv), bia.media_key(conv));
+        assert_eq!(bia.media_key(conv), other_pc.media_key(conv));
+        assert!(ana.media_key(conv).is_some());
+    }
+
+    #[test]
+    fn senha_que_nao_abre_cria_chave_nova_e_troca_a_do_servidor() {
+        let a = user(1);
+        let mut out = Vec::new();
+        let (_, old) = Account::create("senha antiga").unwrap();
+        let mut ana = E2ee::in_memory(a);
+        ana.set_password("senha nova".into());
+        assert!(
+            ana.welcome(Some(keys_of(old)), &mut out)
+                .unwrap()
+                .is_empty()
+        );
         let [
-            ClientMessage::Commit {
-                welcome: Some(welcome),
-                added,
-                ..
+            ClientMessage::SetAccountKeys {
+                keys,
+                replace: true,
             },
         ] = &take(&mut out)[..]
         else {
             panic!()
         };
-        assert_eq!(*added, [note, bia_pc]);
-        assert!(on_sala.accepted(conv, &mut out));
-        let ready = state(1, vec![sala, note, bia_pc], vec![]);
-        on_sala.group_state(conv, ready.clone(), &mut out);
-        assert!(on_note.welcome(conv, 1, welcome, &mut out));
-        on_note.group_state(conv, ready.clone(), &mut out);
-        assert!(on_bia.welcome(conv, 1, welcome, &mut out));
-        on_bia.group_state(conv, ready, &mut out);
-        take(&mut out);
-
-        // Ana manda do pc da sala: o notebook dela (mesma conta) lê.
-        on_sala
-            .send(conv, "do pc da sala".into(), &mut out)
-            .unwrap();
-        let [ClientMessage::SendMessage { sealed, .. }] = &take(&mut out)[..] else {
-            panic!()
-        };
-        let mut on_notebook = message(30, conv, ana, sealed);
-        on_note.reveal(&mut on_notebook);
-        assert_eq!(on_notebook.text, "do pc da sala");
-        let mut at_bia = message(30, conv, ana, sealed);
-        on_bia.reveal(&mut at_bia);
-        assert_eq!(at_bia.text, "do pc da sala");
-        // E o pc da sala continua vendo a própria.
-        let mut own = message(30, conv, ana, sealed);
-        on_sala.reveal(&mut own);
-        assert_eq!(own.text, "do pc da sala");
-
-        // Assinada pelo notebook de Ana mas dita como de Bia: falsificação.
-        on_note.send(conv, "do notebook".into(), &mut out).unwrap();
-        let [ClientMessage::SendMessage { sealed, .. }] = &take(&mut out)[..] else {
-            panic!()
-        };
-        let mut forged = message(31, conv, bia, sealed);
-        on_bia.reveal(&mut forged);
-        assert_eq!(forged.text, FORGED);
-        let mut real = message(31, conv, ana, sealed);
-        on_sala.reveal(&mut real);
-        assert_eq!(real.text, "do notebook");
-
-        // Os três aparelhos têm a mesma chave da chamada.
-        assert_eq!(on_sala.media_key(conv), on_note.media_key(conv));
-        assert_eq!(on_sala.media_key(conv), on_bia.media_key(conv));
+        ana.account_keys(keys.clone(), &mut out);
+        assert!(ana.ready());
     }
 
-    /// O notebook saiu da conta: o próximo commit tira a folha dele pela
-    /// credencial `conta:aparelho`.
     #[test]
-    fn aparelho_tirado_da_conta_sai_do_grupo() {
-        let conv = ConversationId(Uuid::from_u128(81));
-        let ana = user(1);
-        let (sala, note) = (DeviceId(Uuid::from_u128(11)), DeviceId(Uuid::from_u128(12)));
-        let mut on_sala = E2ee::in_memory_on(ana, sala);
-        let mut on_note = E2ee::in_memory_on(ana, note);
-        let mut out = Vec::new();
-        on_note.key_package_stock(0, &mut out);
-        let [ClientMessage::UploadKeyPackages { packages, .. }] = &take(&mut out)[..] else {
-            panic!()
-        };
-        let note_package = packages[0].clone();
-        let state = |epoch, members: Vec<DeviceId>, pending_add, pending_remove| ServerGroup {
-            epoch,
-            members,
-            pending_add,
-            pending_remove,
-            committer: Some(sala),
-        };
-        on_sala.group_state(conv, state(0, vec![], vec![sala, note], vec![]), &mut out);
-        on_sala.accepted(conv, &mut out);
-        on_sala.group_state(conv, state(0, vec![sala], vec![note], vec![]), &mut out);
-        take(&mut out);
-        on_sala.key_packages(
-            conv,
-            vec![KeyPackageOf {
-                device_id: note,
-                package: note_package,
-            }],
-            &mut out,
-        );
-        take(&mut out);
-        assert!(on_sala.accepted(conv, &mut out));
-        on_sala.group_state(
-            conv,
-            state(1, vec![sala, note], vec![], vec![note]),
-            &mut out,
-        );
-        let [ClientMessage::Commit { removed, .. }] = &take(&mut out)[..] else {
-            panic!()
-        };
-        assert_eq!(*removed, [note]);
-        assert!(on_sala.accepted(conv, &mut out));
-        let members = on_sala.groups[&conv].members();
-        assert_eq!(members, [credential(ana, sala)]);
-    }
-
-    /// O servidor recomeçou o grupo (banco recomeçado). Bia estava offline e
-    /// ainda tem o grupo velho, de época igual à do convite novo: antes ela
-    /// ignorava o convite e a conversa ficava em "trocando chaves".
-    #[test]
-    fn grupo_recomecado_no_servidor_nao_prende_ninguem() {
-        let conv = ConversationId(Uuid::from_u128(80));
-        let (a, b) = (user(1), user(2));
-        let mut ana = E2ee::in_memory(a);
-        let mut bia = E2ee::in_memory(b);
-        let mut out = Vec::new();
-        let state = |epoch, members: Vec<UserId>, pending_add: Vec<UserId>| ServerGroup {
-            epoch,
-            members: members.into_iter().map(dev).collect(),
-            pending_add: pending_add.into_iter().map(dev).collect(),
-            pending_remove: vec![],
-            committer: Some(dev(a)),
-        };
-        // Ana cria o grupo e põe Bia; devolve o convite.
-        let make_group = |ana: &mut E2ee, bia: &mut E2ee, out: &mut Vec<ClientMessage>| {
-            bia.key_package_stock(0, out);
-            let [ClientMessage::UploadKeyPackages { packages, .. }] = &take(out)[..] else {
-                panic!()
-            };
-            let package = packages[0].clone();
-            ana.group_state(conv, state(0, vec![], vec![a, b]), out);
-            assert!(matches!(
-                &take(out)[..],
-                [ClientMessage::Commit { commit: None, .. }]
-            ));
-            ana.accepted(conv, out);
-            ana.group_state(conv, state(0, vec![a], vec![b]), out);
-            take(out);
-            ana.key_packages(
-                conv,
-                vec![KeyPackageOf {
-                    device_id: dev(b),
-                    package,
-                }],
-                out,
-            );
-            let [
-                ClientMessage::Commit {
-                    welcome: Some(welcome),
-                    ..
-                },
-            ] = &take(out)[..]
-            else {
-                panic!()
-            };
-            let welcome = welcome.clone();
-            assert!(ana.accepted(conv, out));
-            ana.group_state(conv, state(1, vec![a, b], vec![]), out);
-            take(out);
-            welcome
-        };
-        let welcome = make_group(&mut ana, &mut bia, &mut out);
-        assert!(bia.welcome(conv, 1, &welcome, &mut out));
-        take(&mut out);
-
-        // O servidor recomeça: Ana (online) vê o grupo vazio, larga o velho
-        // e cria de novo, mesmo com o grupo daqui na época 1.
-        let welcome = make_group(&mut ana, &mut bia, &mut out);
-        // Bia não viu o recomeço: tem o grupo velho, na mesma época 1 do
-        // convite novo. Entra no novo.
-        assert!(bia.welcome(conv, 1, &welcome, &mut out));
-        // O mesmo convite de novo (o servidor manda os guardados ao entrar):
-        // já usado, não mexe no grupo nem pede para entrar de novo.
-        assert!(!bia.welcome(conv, 1, &welcome, &mut out));
-        assert!(
-            !take(&mut out)
-                .iter()
-                .any(|m| matches!(m, ClientMessage::RejoinGroup { .. }))
-        );
-        bia.group_state(conv, state(1, vec![a, b], vec![]), &mut out);
-        take(&mut out);
-        // E as duas conversam no grupo novo.
-        ana.send(conv, "voltou".into(), &mut out).unwrap();
-        let [ClientMessage::SendMessage { sealed, .. }] = &take(&mut out)[..] else {
-            panic!()
-        };
-        let mut received = message(20, conv, a, sealed);
-        bia.reveal(&mut received);
-        assert_eq!(received.text, "voltou");
-        assert_eq!(ana.media_key(conv), bia.media_key(conv));
+    fn mensagem_do_modelo_antigo_mostra_a_copia_ou_o_aviso() {
+        let conv = ConversationId(Uuid::from_u128(5));
+        let mut ana = E2ee::in_memory(user(1));
+        ana.legacy.insert(MessageId(1), "lida antes".into());
+        let mls = Sealed(vec![0, 1, 2, 3]);
+        let mut read = message(1, conv, user(2), &mls);
+        ana.reveal(&mut read);
+        assert_eq!(read.text, "lida antes");
+        let mut unread = message(2, conv, user(2), &mls);
+        ana.reveal(&mut unread);
+        assert_eq!(unread.text, OLD);
     }
 }

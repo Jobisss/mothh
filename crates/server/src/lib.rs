@@ -5,6 +5,7 @@ pub mod auth;
 pub mod calls;
 pub mod devices;
 pub mod groups;
+pub mod keys;
 mod listening;
 pub mod login_limit;
 pub mod mail;

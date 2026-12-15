@@ -73,6 +73,7 @@ pub struct AppState {
     /// quando: passado `stall_timeout` sem agir, a vez passa a outro.
     pub(crate) stalls: Arc<std::sync::Mutex<HashMap<ConversationId, crate::mls::Stall>>>,
     pub(crate) stall_timeout: std::time::Duration,
+    pub(crate) device_approval: bool,
     /// Quando o log disse pela última vez por que o grupo de cada conversa
     /// está parado (no máximo uma vez por minuto por conversa).
     pub(crate) stuck_logged: Arc<std::sync::Mutex<HashMap<ConversationId, std::time::Instant>>>,
@@ -186,7 +187,17 @@ impl AppState {
             stalls: Arc::default(),
             stuck_logged: Arc::default(),
             stall_timeout: std::time::Duration::from_secs(20),
+            device_approval: false,
         }
+    }
+
+    /// Aparelho novo espera aprovação num aparelho já aprovado. Desligado
+    /// desde 15/12/2026: a senha já abre a chave da conta, e o Jobiss quer
+    /// entrar de qualquer lugar e já ver as mensagens. Os testes da
+    /// aprovação ligam.
+    pub fn with_device_approval(mut self) -> Self {
+        self.device_approval = true;
+        self
     }
 
     /// Quanto tempo o `committer` escolhido tem para agir antes de a vez

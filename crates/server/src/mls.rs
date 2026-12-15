@@ -468,6 +468,8 @@ impl AppState {
 
     /// Manda o `GroupState` da conversa para quem está nela.
     pub(crate) async fn announce_group(&self, id: ConversationId) -> Result<(), String> {
+        // As chaves do modelo novo (`keys.rs`) mudam nos mesmos momentos.
+        self.announce_keys(id).await?;
         let recipients = self.member_ids(id).await?;
         if recipients.is_empty() {
             return Ok(());

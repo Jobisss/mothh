@@ -49,6 +49,30 @@ Cada instalação do app que entra numa conta é um aparelho (tabela `devices`),
 - **Histórico**: o aparelho novo só lê o que chegou depois de entrar nos grupos. O texto já lido continua só no aparelho que o leu (cópia local cifrada com a chave da conta, a mesma de antes dos aparelhos).
 - **App antigo**: sem `Hello`, o aparelho tem o id da própria conta (o que o app antigo espera). Ao se atualizar, continua o mesmo aparelho, sem pedir aprovação.
 
+## Chave da conta (desde 15/12/2026)
+
+O texto e a chamada deixaram de usar o MLS por aparelho. Agora cada conversa
+tem uma chave fixa, e cada membro recebe essa chave trancada para o par
+X25519 da conta dele. A chave da conta fica no servidor trancada por uma
+chave derivada da senha (Argon2id). Quem entra com a senha, de qualquer
+aparelho, abre a conta, recebe as chaves das conversas e lê todo o
+histórico. A chamada tira a chave da mídia da chave da conversa e entra na
+hora. O código está em `crates/crypto/src/account.rs`,
+`crates/server/src/keys.rs` e `crates/client/src/e2ee.rs`.
+
+- O banco só tem bytes cifrados. Mas a senha passa pelo servidor no login,
+  então quem controla o servidor conseguiria derivar a chave da conta. É a
+  troca que foi feita para poder ler tudo de qualquer lugar.
+- Aparelho novo não espera mais aprovação (`AppState::with_device_approval`
+  liga de novo).
+- Quem sai de uma conversa perde a chave guardada no servidor, mas a chave da
+  conversa não muda. Quem guardou a chave antes de sair ainda abriria
+  mensagens novas se conseguisse os bytes do banco.
+- Recuperar a senha por e-mail apaga a chave da conta. O próximo login cria
+  outra, e os outros membros entregam as conversas de novo. As conversas em
+  que ninguém mais tem a chave ficam sem abrir.
+- Mensagens do MLS antigo só aparecem no aparelho que já as tinha lido.
+
 ## Pontos de atenção
 
 - **Verificação de identidade**: código de segurança ou QR para conferir chaves; sem isso o servidor poderia trocar chaves no meio.

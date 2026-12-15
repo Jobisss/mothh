@@ -24,7 +24,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use crate::audio::{AudioHandle, mm_ss};
 use crate::call::{self, CallHandle, CallPerson, ShareRequest};
 use crate::devices::Devices;
-use crate::e2ee::{self, E2ee, ServerGroup};
+use crate::e2ee::{self, E2ee};
 use crate::links;
 use crate::mentions;
 use crate::modules::{Module, Modules};
@@ -168,6 +168,10 @@ struct LocalState {
     /// O aviso da tela de login depois de cair da conta (o aparelho foi
     /// desconectado): sobrevive à reconexão, que limpa o erro.
     login_notice: Option<String>,
+    /// A senha digitada no login ou no cadastro, até a chave da conta abrir
+    /// (ela tranca a chave; ver `e2ee.rs`). Sobrevive à reconexão de quando
+    /// o aparelho novo é aprovado.
+    password: Option<String>,
 }
 
 /// Resposta para quem tenta trocar nome ou senha num servidor antigo.
@@ -448,17 +452,21 @@ async fn connection(
                         } else { None }
                     }
                     Command::Login { username, password } => {
+                        state.password = Some(password.clone());
                         Some(ClientMessage::Login { username, password })
                     }
                     Command::Register {
                         username,
                         email,
                         password,
-                    } => Some(ClientMessage::Register {
-                        username,
-                        password,
-                        email: Some(email),
-                    }),
+                    } => {
+                        state.password = Some(password.clone());
+                        Some(ClientMessage::Register {
+                            username,
+                            password,
+                            email: Some(email),
+                        })
+                    }
                     Command::RequestReset(email) => {
                         Some(ClientMessage::RequestPasswordReset { email })
                     }
@@ -637,7 +645,9 @@ async fn connection(
                     }
                     Command::ChangePassword { current, new } => {
                         state.profile_pending = Some(ProfileOp::Password);
-                        Some(ClientMessage::ChangePassword { current, new })
+                        // A chave da conta passa a abrir com a senha nova.
+                        let keys = state.e2ee.as_ref().and_then(|e| e.rewrap(&new));
+                        Some(ClientMessage::ChangePassword { current, new, keys })
                     }
                     command @ (Command::LeaveCall
                     | Command::ToggleMute
@@ -685,28 +695,6 @@ async fn connection(
                         if send(&mut sink, &ClientMessage::Diagnostic { text }).await.is_err() {
                             return Ended::Lost;
                         }
-                    }
-                }
-                // Na chamada: confere se perdemos algum commit do grupo, para
-                // a chave da mídia não ficar velha (ver `E2ee::catch_up`).
-                if let Some(conversation_id) = state.call.as_ref().map(|c| c.conversation_id)
-                    && let Some(e2ee) = &mut state.e2ee
-                {
-                    let mut out = Vec::new();
-                    e2ee.catch_up(conversation_id, &mut out);
-                    for msg in out {
-                        if send(&mut sink, &msg).await.is_err() {
-                            return Ended::Lost;
-                        }
-                    }
-                }
-                let stuck = state.e2ee.as_ref().map(|e| e.stuck()).unwrap_or_default();
-                for conversation_id in stuck {
-                    if send(&mut sink, &ClientMessage::NudgeGroup { conversation_id })
-                        .await
-                        .is_err()
-                    {
-                        return Ended::Lost;
                     }
                 }
             }
@@ -1103,13 +1091,10 @@ fn start_call(
             .outgoing
             .push(ClientMessage::LeaveCall { conversation_id });
         crate::diag::report(
-            "chamada: não entrou, este aparelho não tem a chave do grupo desta conversa \
-             (está fora do grupo cifrado); pedindo para entrar no grupo de novo"
+            "chamada: não entrou, a chave desta conversa ainda não chegou; \
+             entra sozinha quando ela chegar"
                 .to_string(),
         );
-        if let Some(e2ee) = &mut state.e2ee {
-            e2ee.catch_up(conversation_id, &mut state.outgoing);
-        }
         state.call_waiting_key = Some(conversation_id);
         set_status(ui, WAITING_KEY.into());
         render(state, ui);
@@ -1788,6 +1773,8 @@ fn apply(
             email,
             device_id,
             approval_code,
+            account_keys_supported,
+            account_keys,
         } => {
             let device = device_id.unwrap_or(DeviceId(user_id.0));
             state.device = Some(device);
@@ -1819,9 +1806,6 @@ fn apply(
                 .photos
                 .welcome(photo_version, my_photo.as_deref(), &mut state.outgoing);
             // As chaves são da conta: outra conta no mesmo perfil abre as dela.
-            if let Some(e2ee) = &mut state.e2ee {
-                e2ee.reconnected();
-            }
             if state
                 .e2ee
                 .as_ref()
@@ -1837,6 +1821,35 @@ fn apply(
                         None
                     }
                 };
+            }
+            // Abre a chave da conta: com a guardada neste aparelho ou com a
+            // senha. Aparelho esperando aprovação abre depois de aprovado.
+            if account_keys_supported
+                && state.approval_code.is_none()
+                && let Some(e2ee) = &mut state.e2ee
+                && !e2ee.ready()
+            {
+                if let Some(password) = state.password.clone() {
+                    e2ee.set_password(password);
+                }
+                match e2ee.welcome(account_keys, &mut state.outgoing) {
+                    Ok(_) => {
+                        if e2ee.ready() {
+                            state.password = None;
+                        }
+                    }
+                    Err(e2ee::NeedPassword) => {
+                        // Entrou pelo token, sem senha, e este aparelho não
+                        // tem a chave da conta guardada (a primeira vez com a
+                        // criptografia nova): pede a senha uma vez.
+                        forget_session(state, saved, ui);
+                        let notice = "A criptografia das conversas mudou: entre com a sua senha \
+                                      uma vez para abrir as mensagens neste aparelho.";
+                        state.login_notice = Some(notice.into());
+                        set_auth_error(ui, notice.into());
+                        return Some(ClientMessage::Logout);
+                    }
+                }
             }
             let mut conversations = conversations;
             for conversation in &mut conversations {
@@ -2176,86 +2189,46 @@ fn apply(
             }
             push_profile_views(state, ui);
         }
-        ServerMessage::KeyPackageStock { count } => {
-            if let Some(e2ee) = &mut state.e2ee {
-                e2ee.key_package_stock(count, &mut state.outgoing);
+        // Do modelo antigo (MLS): o servidor ainda manda para os apps
+        // antigos; este não usa mais.
+        ServerMessage::KeyPackageStock { .. }
+        | ServerMessage::GroupState { .. }
+        | ServerMessage::KeyPackages { .. }
+        | ServerMessage::Commit { .. }
+        | ServerMessage::Commits { .. }
+        | ServerMessage::GroupWelcome { .. }
+        | ServerMessage::CommitAccepted { .. }
+        | ServerMessage::CommitRejected { .. } => {}
+        ServerMessage::AccountKeys { keys } => {
+            let ready = state
+                .e2ee
+                .as_mut()
+                .map(|e| e.account_keys(keys, &mut state.outgoing))
+                .unwrap_or_default();
+            if state.e2ee.as_ref().is_some_and(|e| e.ready()) {
+                state.password = None;
+            }
+            for conversation_id in ready {
+                after_mls(state, conversation_id, true, ui);
             }
         }
-        ServerMessage::GroupState {
-            conversation_id,
-            epoch,
-            members,
-            pending_add,
-            pending_remove,
-            committer,
-        } => {
-            let info = ServerGroup {
-                epoch,
-                members,
-                pending_add,
-                pending_remove,
-                committer,
-            };
-            let changed = state
+        ServerMessage::ConversationKeys { keys } => {
+            let ready = state
                 .e2ee
                 .as_mut()
-                .is_some_and(|e| e.group_state(conversation_id, info, &mut state.outgoing));
-            after_mls(state, conversation_id, changed, ui);
-        }
-        ServerMessage::KeyPackages {
-            conversation_id,
-            packages,
-        } => {
-            if let Some(e2ee) = &mut state.e2ee {
-                e2ee.key_packages(conversation_id, packages, &mut state.outgoing);
+                .map(|e| e.conversation_keys(keys, &mut state.outgoing))
+                .unwrap_or_default();
+            for conversation_id in ready {
+                after_mls(state, conversation_id, true, ui);
             }
         }
-        ServerMessage::Commit {
+        ServerMessage::KeyNeeded {
             conversation_id,
-            commit,
-        } => {
-            let changed = state
-                .e2ee
-                .as_mut()
-                .is_some_and(|e| e.commits(conversation_id, &[commit], false, &mut state.outgoing));
-            after_mls(state, conversation_id, changed, ui);
-        }
-        ServerMessage::Commits {
-            conversation_id,
-            commits,
-        } => {
-            let changed = state
-                .e2ee
-                .as_mut()
-                .is_some_and(|e| e.commits(conversation_id, &commits, true, &mut state.outgoing));
-            after_mls(state, conversation_id, changed, ui);
-        }
-        ServerMessage::GroupWelcome {
-            conversation_id,
-            epoch,
-            welcome,
-        } => {
-            let changed = state
-                .e2ee
-                .as_mut()
-                .is_some_and(|e| e.welcome(conversation_id, epoch, &welcome, &mut state.outgoing));
-            after_mls(state, conversation_id, changed, ui);
-        }
-        ServerMessage::CommitAccepted {
-            conversation_id, ..
-        } => {
-            let changed = state
-                .e2ee
-                .as_mut()
-                .is_some_and(|e| e.accepted(conversation_id, &mut state.outgoing));
-            after_mls(state, conversation_id, changed, ui);
-        }
-        ServerMessage::CommitRejected {
-            conversation_id,
-            epoch,
+            user_id,
+            public,
         } => {
             if let Some(e2ee) = &mut state.e2ee {
-                e2ee.rejected(conversation_id, epoch, &mut state.outgoing);
+                e2ee.key_needed(conversation_id, user_id, &public.0, &mut state.outgoing);
             }
         }
         ServerMessage::Error { reason } => {

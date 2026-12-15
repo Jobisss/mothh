@@ -29,6 +29,27 @@ pub struct UserId(pub Uuid);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct DeviceId(pub Uuid);
 
+/// O que o servidor guarda da chave da conta (ver `crypto::account`): a
+/// chave trancada pela senha (com o sal), e o par X25519 da conta (a parte
+/// pública aberta, a secreta trancada pela chave da conta).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountKeys {
+    pub salt: Sealed,
+    pub wrapped: Sealed,
+    pub public: Sealed,
+    pub secret: Sealed,
+}
+
+/// A chave de uma conversa, trancada para a conta de quem recebe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationKey {
+    pub conversation_id: ConversationId,
+    pub sealed: Sealed,
+}
+
+/// Maior tamanho de uma chave trancada (conta ou conversa).
+pub const MAX_KEY_BYTES: usize = 512;
+
 /// Um aparelho da conta, como aparece em Configurações → Aparelhos.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {
@@ -484,6 +505,28 @@ pub enum ClientMessage {
     ChangePassword {
         current: String,
         new: String,
+        /// A mesma chave da conta, trancada pela senha nova. Sem ela, quem
+        /// entrar com a senha nova não destranca as conversas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keys: Option<AccountKeys>,
+    },
+    /// Guarda a chave da conta (resposta: `AccountKeys`, com a que ficou).
+    /// Sem `replace`, só vale se a conta ainda não tem uma. Com `replace`
+    /// (a senha não destranca mais a chave guardada), troca a chave e
+    /// esquece as chaves das conversas desta conta: os outros membros
+    /// entregam de novo.
+    SetAccountKeys {
+        keys: AccountKeys,
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Entrega a chave da conversa a um membro (resposta a `KeyNeeded`),
+    /// trancada para a conta dele. Para criar a chave de uma conversa que
+    /// ainda não tem nenhuma, entregue a si mesmo: só a primeira vale.
+    ShareConversationKey {
+        conversation_id: ConversationId,
+        user_id: UserId,
+        sealed: Sealed,
     },
     /// Troca o nome de usuário (o mesmo do login). Quem divide uma conversa
     /// com você recebe um `UserRenamed` (você também).
@@ -615,6 +658,13 @@ pub enum ServerMessage {
         /// aparelho que já está na conta. Até lá não vê conversa nenhuma.
         #[serde(default)]
         approval_code: Option<String>,
+        /// O servidor guarda a chave da conta e as das conversas
+        /// (`crypto::account`). Servidor antigo não manda: `false`.
+        #[serde(default)]
+        account_keys_supported: bool,
+        /// A chave da conta guardada, se a conta já tem uma.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_keys: Option<AccountKeys>,
     },
     /// Os aparelhos da conta. Chega logo depois do `Welcome` e de novo a cada
     /// mudança (um aparelho novo pedindo para entrar, aprovado, removido).
@@ -698,6 +748,23 @@ pub enum ServerMessage {
     },
     /// A senha foi trocada (resposta a `ChangePassword`).
     PasswordChanged,
+    /// A chave da conta guardada no servidor (resposta a `SetAccountKeys`).
+    AccountKeys {
+        keys: AccountKeys,
+    },
+    /// Chaves de conversas para esta conta: todas logo depois do `Welcome`,
+    /// e cada uma nova que chegar.
+    ConversationKeys {
+        keys: Vec<ConversationKey>,
+    },
+    /// `user_id` ainda não tem a chave da conversa. Vai para quem tem, que
+    /// responde com `ShareConversationKey` trancada para `public`. Quando
+    /// ninguém da conversa tem, vai para o próprio `user_id`, que cria uma.
+    KeyNeeded {
+        conversation_id: ConversationId,
+        user_id: UserId,
+        public: Sealed,
+    },
     /// Alguém trocou de nome; quem mostra o nome antigo troca pelo novo.
     UserRenamed {
         user_id: UserId,
@@ -1468,6 +1535,7 @@ mod tests {
             ClientMessage::ChangePassword {
                 current: "velha-123".into(),
                 new: "nova-12345".into(),
+                keys: None,
             },
             ClientMessage::Rename {
                 username: "lia2".into(),
