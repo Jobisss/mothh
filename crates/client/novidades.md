@@ -8,6 +8,10 @@ Como escrever: uma seção `## X.Y.Z` por versão, a mais nova em cima, e uma
 linha `- ` por novidade, em português simples, falando com quem usa o app.
 Se a release sair com outro número, é só trocar o título da seção.
 
+## 0.6.14
+
+- Chamada que trava ("conexão ruim" e ninguém se ouvindo) agora sai e entra de novo sozinha, sem você precisar fazer isso.
+
 ## 0.6.13
 
 - Entrou de outro computador? Agora todas as conversas e o histórico abrem só com a sua senha, sem aprovar o aparelho no antigo.

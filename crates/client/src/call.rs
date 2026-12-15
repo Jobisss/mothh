@@ -549,6 +549,7 @@ async fn run(
     let mut muted = false;
     let mut status = Status::default();
     let mut audio_stats = AudioStats::default();
+    let mut lost_samples = 0u32;
     let mut stats_tick = interval(STATS);
     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut view = viewing().get();
@@ -640,6 +641,18 @@ async fn run(
                     viewing().watch_screen(&id, false);
                 }
                 Some(RoomEvent::TrackPublished { .. }) => sync_subscriptions(&room, &view, ui),
+                // O pedido de uma faixa falhou: antes ficava assim, sem som
+                // daquela pessoa até sair e entrar. Pede de novo.
+                Some(RoomEvent::TrackSubscriptionFailed { participant, error, track_sid }) => {
+                    crate::diag::report(format!(
+                        "chamada: não deu para receber uma faixa de {}: {error}; pedindo de novo",
+                        participant.name()
+                    ));
+                    if let Some(publication) = participant.track_publications().get(&track_sid) {
+                        publication.set_subscribed(false);
+                    }
+                    sync_subscriptions(&room, &view, ui);
+                }
                 Some(RoomEvent::LocalTrackSubscribed { track }) => someone_watching(&track),
                 // Parou de mostrar (ou trocou de janela: vem outra faixa logo
                 // depois, e quem assistia continua assistindo).
@@ -748,6 +761,24 @@ async fn run(
                     Err(_) => None,
                 };
                 audio_stats.sample(&room, &names, status.ping_ms, route).await;
+                // "Conexão ruim" que não volta, ou alguém com o microfone
+                // ligado de quem não chega nada: antes a pessoa precisava
+                // sair e entrar de novo para se ouvirem. Agora o app faz isso.
+                if matches!(me.connection_quality(), ConnectionQuality::Lost) {
+                    lost_samples += 1;
+                } else {
+                    lost_samples = 0;
+                }
+                let stalled = audio_stats.stalled(&names);
+                if lost_samples >= STALLED_SAMPLES || !stalled.is_empty() {
+                    crate::diag::report(format!(
+                        "chamada: travada (conexão {:?}, sem áudio de: {}); entrando de novo",
+                        me.connection_quality(),
+                        stalled.join(", ")
+                    ));
+                    let _ = room.close().await;
+                    return Err(REJOIN.into());
+                }
             }
             _ = device_check.tick() => {
                 if let Err(reason) = use_audio_devices(&audio, devices, true, false, &mut applied) {
@@ -900,6 +931,9 @@ struct AudioStats {
     /// Por pessoa: (bytes, pacotes recebidos, pacotes perdidos) da última medida.
     last: HashMap<String, (u64, u64, i64)>,
     logged: Option<Instant>,
+    /// Por pessoa com o microfone ligado: quantas medidas seguidas sem
+    /// chegar nenhum pacote de áudio dela.
+    silent: HashMap<String, u32>,
 }
 
 impl AudioStats {
@@ -940,7 +974,19 @@ impl AudioStats {
                 inbound.received.packets_received,
                 inbound.received.packets_lost,
             );
-            let (bytes0, got0, lost0) = self.last.insert(id.clone(), now).unwrap_or(now);
+            let previous = self.last.insert(id.clone(), now);
+            let (bytes0, got0, lost0) = previous.unwrap_or(now);
+            let mic_on = participant
+                .track_publications()
+                .values()
+                .any(|publication| {
+                    publication.source() == TrackSource::Microphone && !publication.is_muted()
+                });
+            if previous.is_some() && mic_on && now.1 == got0 {
+                *self.silent.entry(id.clone()).or_default() += 1;
+            } else {
+                self.silent.remove(&id);
+            }
             if log_now {
                 let kbps =
                     (now.0.saturating_sub(bytes0)) as f64 * 8.0 / 1000.0 / STATS.as_secs_f64();
@@ -975,6 +1021,26 @@ impl AudioStats {
         }
     }
 }
+
+impl AudioStats {
+    /// De quem não chega áudio nenhum há [`STALLED_SAMPLES`] medidas, com o
+    /// microfone ligado: a pessoa não está sendo ouvida.
+    fn stalled(&self, names: &HashMap<String, String>) -> Vec<String> {
+        self.silent
+            .iter()
+            .filter(|(_, n)| **n >= STALLED_SAMPLES)
+            .map(|(id, _)| names.get(id).cloned().unwrap_or_else(|| id.clone()))
+            .collect()
+    }
+}
+
+/// Quantas medidas ([`STATS`]) seguidas sem áudio de alguém, ou com a nossa
+/// conexão caída, antes de entrar de novo na sala sozinho.
+const STALLED_SAMPLES: u32 = 4;
+
+/// O que `run` devolve quando a chamada travou e o app deve entrar de novo
+/// sozinho (o que a pessoa fazia à mão: sair e entrar).
+pub const REJOIN: &str = "chamada travada: entrando de novo";
 
 /// Que volume vale para uma faixa de áudio: voz ou som da tela.
 fn volume_kind(source: TrackSource) -> Option<volume::Kind> {

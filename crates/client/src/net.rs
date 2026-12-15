@@ -172,6 +172,8 @@ struct LocalState {
     /// (ela tranca a chave; ver `e2ee.rs`). Sobrevive à reconexão de quando
     /// o aparelho novo é aprovado.
     password: Option<String>,
+    /// Quando a chamada travou e entrou de novo sozinha (ver `call::REJOIN`).
+    call_rejoins: Vec<std::time::Instant>,
 }
 
 /// Resposta para quem tenta trocar nome ou senha num servidor antigo.
@@ -1047,7 +1049,20 @@ fn call_command(
                 return None;
             }
             state.call = None;
-            if let Some(reason) = reason {
+            // Travou: sai e entra de novo sozinho, no máximo três vezes em
+            // dois minutos (para não ficar num laço se a rede não volta).
+            let now = std::time::Instant::now();
+            state
+                .call_rejoins
+                .retain(|at| now.duration_since(*at) < Duration::from_secs(120));
+            if reason.as_deref() == Some(call::REJOIN) && state.call_rejoins.len() < 3 {
+                state.call_rejoins.push(now);
+                set_status(ui, "a chamada travou: entrando de novo...".into());
+                state.call_pending = Some(conversation_id);
+                state
+                    .outgoing
+                    .push(ClientMessage::JoinCall { conversation_id });
+            } else if let Some(reason) = reason {
                 set_status(ui, reason);
             }
             Some(ClientMessage::LeaveCall { conversation_id })
