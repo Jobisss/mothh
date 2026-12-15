@@ -8,6 +8,17 @@ Como escrever: uma seção `## X.Y.Z` por versão, a mais nova em cima, e uma
 linha `- ` por novidade, em português simples, falando com quem usa o app.
 Se a release sair com outro número, é só trocar o título da seção.
 
+## 0.6.13
+
+- Entrou de outro computador? Agora todas as conversas e o histórico abrem só com a sua senha, sem aprovar o aparelho no antigo.
+- A chamada entra na hora, sem esperar a troca de chaves.
+- Na primeira vez com esta versão o mothh pede a sua senha uma vez para abrir as conversas.
+
+## 0.6.12
+
+- Corrigido: se o computador desligasse na hora errada, o mothh podia perder as chaves e mostrar tudo como "[cifrada]". Agora ele se recupera sozinho.
+- Abrir o mothh de novo com ele na bandeja mostra a janela que já estava aberta.
+
 ## 0.6.11
 
 - Cada conversa guarda o que você deixou escrito: trocar de grupo não leva mais o texto junto, e o "@" sugere só quem está na conversa aberta.
